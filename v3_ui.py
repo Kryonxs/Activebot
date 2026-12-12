@@ -1,5 +1,5 @@
 """Discord interactions for the V3 service."""
-import asyncio, csv, io, re, time
+import asyncio, csv, io, logging, re, time
 from datetime import datetime, timedelta, timezone
 import discord
 from discord import app_commands
@@ -8,6 +8,8 @@ from service import (PERMISSIONS, duration_seconds, MESSAGE_POINTS, DECAY_POINTS
                      privilege_label)
 from card import render, render_png
 from functools import lru_cache
+
+log = logging.getLogger('activebot.ui')
 
 try:  # voice rates live in the accrual engine
     from voice import RATES
@@ -25,28 +27,32 @@ PERMISSION_LABELS={'give':'начисление','delete':'списание','re
                    'report':'просмотр чужих отчётов','weekly':'недельная статистика',
                    'privileges':'управление привилегиями','logs':'просмотр журнала'}
 KIND_META={
-    'reputation':('💰','Репутация'),'inactivity':('💤','Списание за неактивность'),
+    'reputation':('💰','Репутация'),'message':('💬','Сообщение'),'inactivity':('💤','Списание за неактивность'),
     'voice':('🎙️','Голосовая активность'),'freeze':('❄️','Заморозка'),
     'unfreeze':('🔥','Разморозка'),'privilege':('💎','Привилегия'),
     'privilege_expired':('⌛','Истечение привилегии'),'reward':('🎁','Награда'),
     'reward_granted':('🎁','Награда выдана'),'reward_removed':('📤','Награда снята'),
     'reward_deleted':('🗑️','Награда удалена'),'grant':('🛡️','Полномочия'),
-    'settings':('⚙️','Настройки'),'limit':('🚦','Ограничение антифарма'),
+    'settings':('⚙️','Настройки'),'limit':('🚦','Ограничение антифарма'),'daily_limit':('🚦','Лимит антифарма'),
     'notification':('📨','Уведомление'),'reset':('🔄','Сброс'),'admin':('👤','Администратор'),
 }
 CATEGORIES=[
     ('all','🌐 Все события',None),
     ('reputation','💰 Репутация',('reputation','inactivity')),
+    ('text','💬 Текст',('message',)),
     ('voice','🎙️ Голос',('voice',)),
     ('freeze','❄️ Заморозка',('freeze','unfreeze')),
     ('privilege','💎 Привилегии',('privilege','privilege_expired')),
     ('reward','🎁 Награды',('reward','reward_granted','reward_removed','reward_deleted')),
-    ('antifarm','🚦 Антифарм',('limit',)),
+    ('antifarm','🚦 Антифарм',('limit','daily_limit')),
     ('admin','🛡️ Администраторы',('grant','settings','admin')),
     ('notification','📨 Уведомления',('notification',)),
 ]
 CATEGORY_KINDS=dict((key,kinds) for key,_,kinds in CATEGORIES)
 CATEGORY_LABELS=dict((key,label) for key,label,_ in CATEGORIES)
+CATEGORY_COLORS={'all':PURPLE,'reputation':0x35d07f,'text':0x5bc0eb,'voice':0x4aa8ff,
+                 'freeze':0x7fd8ff,'privilege':0x9b6cf0,'reward':0xe8b53c,
+                 'antifarm':0xf08a2e,'admin':0x8b8f9a,'notification':0x8b8f9a}
 
 def admin(i):
     if not i.guild: return False
@@ -63,14 +69,14 @@ async def answer(i,text):
         else:
             await i.response.send_message(text,ephemeral=True)
     except discord.HTTPException:
-        pass
+        log.warning('Не удалось отправить ответ на команду', exc_info=True)
 async def require(i,permission):
     if allowed(i,permission): return True
     await i.response.send_message('Недостаточно прав.',ephemeral=True); return False
 async def give_notice(member,text):
     try: await member.send(text)
     except discord.HTTPException: pass
-def embed(title,description=''): return discord.Embed(title=title,description=description,colour=PURPLE)
+def embed(title,description='',colour=None): return discord.Embed(title=title,description=description,colour=PURPLE if colour is None else colour)
 def user_label(guild,uid):
     member=guild.get_member(uid) if guild else None
     return member.mention if member else f'`{uid}`'
@@ -101,6 +107,12 @@ def msk_time(timestamp):
     except Exception:
         return datetime.fromtimestamp(int(timestamp),timezone.utc).strftime('%d.%m.%Y %H:%M UTC')
 def fmt_int(value): return f'{int(value):,}'.replace(',',' ')
+def journal_value(value):
+    if value is None: return '—'
+    if isinstance(value,bool): return 'да' if value else 'нет'
+    if value in ('True','False'): return 'да' if value=='True' else 'нет'
+    try: return fmt_int(int(value))
+    except (TypeError,ValueError): return str(value)
 def config_int(service,guild,key,default):
     try: return int(service.config(guild,key,default))
     except (TypeError,ValueError): return default
@@ -128,9 +140,12 @@ class InputModal(discord.ui.Modal):
     async def on_submit(self,i):
         if self.owner and not admin(i): return await i.response.send_message('Только для администратора сервера.',ephemeral=True)
         if self.permission and not allowed(i,self.permission): return await i.response.send_message('Недостаточно прав.',ephemeral=True)
+        log.info('Модальное окно «%s» · %s (%s) · сервер %s',self.title,i.user,i.user.id,i.guild_id)
         if self.defer: await i.response.defer(ephemeral=True,thinking=True)
         try: result=await self.handler(i,*[str(x.value).strip() for x in self.fields])
-        except Exception as ex: result=f'❌ Ошибка: {ex}'
+        except Exception as ex:
+            log.exception('Ошибка в модальном окне «%s»',self.title)
+            result=f'Ошибка: {ex}'
         if not i.response.is_done(): await i.response.send_message(result or 'Готово.',ephemeral=True)
         elif result: await i.followup.send(result,ephemeral=True)
 
@@ -159,21 +174,30 @@ class LogsView(discord.ui.View):
         sql+=' ORDER BY id DESC'
         if not all_rows: sql+=' LIMIT 10 OFFSET ?'; params.append(self.page*10)
         return i.client.db.con.execute(sql,params).fetchall()
-    def format_row(self,r):
-        emoji,label=KIND_META.get(r['kind'],('•',r['kind']))
-        ident=f"<@{r['user']}>" if r['user'] else '—'
-        if r['delta'] is not None:
-            operation=f"{r['delta']:+}"+(f" → {r['new_value']}" if r['new_value'] is not None else '')
-            operation=f'`{operation}`'
+    def format_row(self,r,guild=None):
+        _,label=KIND_META.get(r['kind'],('•',r['kind']))
+        who=f"{user_label(guild,r['user'])} · ID {r['user']}" if r['user'] else 'система'
+        old,new=r['old_value'],r['new_value']
+        if r['kind']=='grant':
+            change='выдано' if str(new)=='1' else 'снято'
+        elif r['delta'] is not None:
+            change=f"{r['delta']:+}"
+            if old is not None and new is not None: change+=f" · {journal_value(old)} → {journal_value(new)}"
+        elif old is not None or new is not None:
+            change=f"{journal_value(old)} → {journal_value(new)}"
         else:
-            operation=f"`{label}`"
-        reason=f" · {r['reason']}" if r['reason'] else ''
-        actor=f" · <@{r['actor']}>" if r['actor'] else ''
-        return f"<t:{int(r['at'])}:f> · {label} · {ident} · {operation}{reason}{actor}"
+            change=''
+        parts=[f"<t:{int(r['at'])}:f>",label,who]
+        if change: parts.append(change)
+        if r['reason']: parts.append(str(r['reason']))
+        if r['actor']: parts.append(f"<@{r['actor']}>")
+        if r['channel']: parts.append(f"<#{r['channel']}>")
+        return ' · '.join(parts)
     def show(self,i):
-        rows=self.data(i); lines=[self.format_row(r) for r in rows]
+        rows=self.data(i); lines=[self.format_row(r,i.guild) for r in rows]
         title=f"Журнал активности · {CATEGORY_LABELS.get(self.category,'Все события')} · страница {self.page+1}"
-        return embed(title,('\n'.join(lines) or 'Записей нет.')[:3900])
+        return embed(title,('\n'.join(lines) or 'Записей нет.')[:3900],
+                     CATEGORY_COLORS.get(self.category,PURPLE))
     @discord.ui.button(emoji='◀️',style=discord.ButtonStyle.secondary,row=1)
     async def previous(self,i,button):
         self.page=max(0,self.page-1); await i.response.edit_message(embed=self.show(i),view=self)
@@ -213,7 +237,7 @@ class LogsView(discord.ui.View):
         limits=con.execute('SELECT COUNT(*) FROM v3_limit_events WHERE guild=?',(gid,)).fetchone()[0]
         active=con.execute('SELECT COUNT(*) FROM users WHERE guild=? AND last_active>=?',(gid,time.time()-7*86400)).fetchone()[0]
         roles=con.execute('SELECT kind,COUNT(*) FROM v3_privileges WHERE guild=? GROUP BY kind',(gid,)).fetchall()
-        delta=con.execute("SELECT COALESCE(SUM(CASE WHEN delta>0 THEN delta ELSE 0 END),0),COALESCE(SUM(CASE WHEN delta<0 THEN delta ELSE 0 END),0) FROM v3_log WHERE guild=? AND kind IN ('voice','reputation')",(gid,)).fetchone()
+        delta=con.execute("SELECT COALESCE(SUM(CASE WHEN delta>0 THEN delta ELSE 0 END),0),COALESCE(SUM(CASE WHEN delta<0 THEN delta ELSE 0 END),0) FROM v3_log WHERE guild=? AND delta IS NOT NULL",(gid,)).fetchone()
         text=(f"Участников {i.guild.member_count} · зарегистрировано {registered[0]} · активных {active} · неактивных {registered[0]-active} · средняя репутация {registered[1]:.1f}\n"
               f"Вызывали команду {reports[0]} · вызовов {reports[1]} · чужих отчётов {other}\n"
               f"Заморожено {frozen} · ограничений антифарма {limits} · привилегии "+(', '.join(f'{privilege_label(r[0])}: {r[1]}' for r in roles) or 'нет')+
@@ -237,7 +261,7 @@ class ConfirmUnfreeze(discord.ui.View):
     @discord.ui.button(label='Подтвердить',emoji='✅',style=discord.ButtonStyle.danger)
     async def confirm(self,i,button):
         i.client.capture(i.guild)
-        result=i.client.service.unfreeze(i.guild_id,self.target,i.user.id,'panel')
+        result=i.client.service.unfreeze(i.guild_id,self.target,i.user.id,'panel',getattr(i,'channel_id',None))
         i.client.capture(i.guild)
         await i.response.edit_message(content=(f'{user_label(i.guild,self.target)} разморожен.' if result else 'Заморозка уже не активна.'),view=None)
     @discord.ui.button(label='Отмена',emoji='❌',style=discord.ButtonStyle.secondary)
@@ -296,7 +320,7 @@ class AdminsView(discord.ui.View):
             if not member or member.bot: raise ValueError('Участник сервера не найден.')
             selected=parse_permissions(perms)
             if not selected: raise ValueError('Укажите полномочия: '+', '.join(sorted(PERMISSIONS)))
-            for permission in sorted(selected): i.client.service.grant(i.guild_id,uid,permission,i.user.id,True)
+            for permission in sorted(selected): i.client.service.grant(i.guild_id,uid,permission,i.user.id,True,getattr(i,'channel_id',None))
             return f"{member.mention} — выданы полномочия: {', '.join(PERMISSION_LABELS[p] for p in sorted(selected))}."
         await i.response.send_modal(InputModal('Выдать полномочия',[('Discord ID','ID участника',True),('Полномочия через запятую','give, delete, reset, freeze, report, weekly, privileges, logs',True)],save,owner=True))
     @discord.ui.button(label='Снять',emoji='➖',style=discord.ButtonStyle.danger,row=0)
@@ -308,7 +332,7 @@ class AdminsView(discord.ui.View):
             if not current: return f'У {member.mention} нет делегированных полномочий.'
             selected=parse_permissions(perms) if perms else current
             if not selected<=current: raise ValueError('У участника нет части указанных полномочий.')
-            for permission in sorted(selected): i.client.service.grant(i.guild_id,uid,permission,i.user.id,False)
+            for permission in sorted(selected): i.client.service.grant(i.guild_id,uid,permission,i.user.id,False,getattr(i,'channel_id',None))
             return f"У {member.mention} сняты полномочия: {', '.join(PERMISSION_LABELS[p] for p in sorted(selected))}."
         await i.response.send_modal(InputModal('Снять полномочия',[('Discord ID','ID участника',True),('Полномочия через запятую','Пусто — снять все',False)],save,owner=True))
     @discord.ui.button(label='Список',emoji='📋',style=discord.ButtonStyle.primary,row=0)
@@ -345,7 +369,7 @@ class ConfirmReset(discord.ui.View):
         with con:
             for row in rows:
                 con.execute('DELETE FROM v3_config WHERE guild=? AND key=?',(i.guild_id,row['key']))
-                i.client.service._log(i.guild_id,None,'settings',None,row['key'],'','reset',i.user.id)
+                i.client.service._log(i.guild_id,None,'settings',None,row['key'],'','reset',i.user.id,getattr(i,'channel_id',None))
         await i.response.edit_message(content=f'Сброшено настроек: {len(rows)}. Значения снова стандартные.',view=None)
     @discord.ui.button(label='Отмена',emoji='❌',style=discord.ButtonStyle.secondary)
     async def cancel(self,i,button): await i.response.edit_message(content='Отменено.',view=None)
@@ -364,7 +388,7 @@ class PrivilegesView(discord.ui.View):
             if kind not in ('vip','support','premium'): raise ValueError('Привилегия: vip, support или premium.')
             seconds=duration_seconds(duration or None)
             i.client.capture(i.guild)
-            i.client.service.set_privilege(i.guild_id,member.id,kind,None if seconds is None else time.time()+seconds,i.user.id,'panel')
+            i.client.service.set_privilege(i.guild_id,member.id,kind,None if seconds is None else time.time()+seconds,i.user.id,'panel',getattr(i,'channel_id',None))
             i.client.capture(i.guild)
             return f'{member.mention} — выдана привилегия активности {privilege_label(kind)}.'
         await i.response.send_modal(InputModal('Выдать привилегию',[('Discord ID','ID участника',True),('Привилегия','vip, support или premium',True),('Срок','например 30d; пусто — бессрочно',False)],save,owner=True,defer=True))
@@ -376,7 +400,7 @@ class PrivilegesView(discord.ui.View):
             current=i.client.service.role(i.guild_id,member.id)
             if current=='normal': return f'У {member.mention} нет привилегий, которые можно было снять.'
             i.client.capture(i.guild)
-            i.client.service.set_privilege(i.guild_id,member.id,'normal',None,i.user.id,reason)
+            i.client.service.set_privilege(i.guild_id,member.id,'normal',None,i.user.id,reason,getattr(i,'channel_id',None))
             i.client.capture(i.guild)
             return f'У {member.mention} привилегия активности {privilege_label(current)} снята.'
         await i.response.send_modal(InputModal('Снять привилегию',[('Discord ID','ID участника',True),('Причина','Пусто — без причины',False)],save,owner=True,defer=True))
@@ -414,8 +438,9 @@ class RewardsView(discord.ui.View):
             seconds=duration_seconds(duration or None)
             if remove.lower() not in ('да','нет'): raise ValueError('Снятие: да или нет.')
             with i.client.db.con:
+                old=i.client.db.con.execute('SELECT threshold FROM v3_reward WHERE guild=? AND role=?',(i.guild_id,r.id)).fetchone()
                 i.client.db.con.execute('INSERT OR REPLACE INTO v3_reward(guild,role,threshold,name,duration,remove_below) VALUES(?,?,?,?,?,?)',(i.guild_id,r.id,value,name,seconds,int(remove.lower()=='да')))
-                i.client.service._log(i.guild_id,None,'reward',None,None,value,name,i.user.id)
+                i.client.service._log(i.guild_id,None,'reward',None,old['threshold'] if old else None,value,f'{name} · роль {r.id}',i.user.id,getattr(i,'channel_id',None))
             return f'Награда {r.name} сохранена.'
         await i.response.send_modal(InputModal('Награда за репутацию',[('ID роли','ID роли Discord',True),('Порог','11000',True),('Название','Название награды',True),('Срок','30d или пусто — постоянно',False),('Снимать ниже порога','да или нет',True)],save,owner=True))
     @discord.ui.button(label='Список',emoji='📋',style=discord.ButtonStyle.secondary,row=0)
@@ -428,11 +453,11 @@ class RewardsView(discord.ui.View):
         async def save(i,role_id):
             role_id=int(role_id)
             with i.client.db.con:
-                old=i.client.db.con.execute('SELECT name FROM v3_reward WHERE guild=? AND role=?',(i.guild_id,role_id)).fetchone()
+                old=i.client.db.con.execute('SELECT name,threshold FROM v3_reward WHERE guild=? AND role=?',(i.guild_id,role_id)).fetchone()
                 if not old: raise ValueError('Награда не найдена.')
                 i.client.db.con.execute('DELETE FROM v3_reward WHERE guild=? AND role=?',(i.guild_id,role_id))
                 i.client.db.con.execute('DELETE FROM rewards WHERE guild=? AND role=?',(i.guild_id,role_id))
-                i.client.service._log(i.guild_id,None,'reward_deleted',None,old['name'],None,str(role_id),i.user.id)
+                i.client.service._log(i.guild_id,None,'reward_deleted',None,old['threshold'],None,f"роль {role_id} · {old['name'] or 'без названия'}",i.user.id,getattr(i,'channel_id',None))
             return 'Настройка награды удалена. Роли пользователей сохранены.'
         await i.response.send_modal(InputModal('Удалить награду',[('ID роли','ID роли Discord',True)],save,owner=True))
     @discord.ui.button(emoji='↩️',style=discord.ButtonStyle.secondary,row=0)
@@ -451,7 +476,7 @@ class SettingsView(discord.ui.View):
             except ZoneInfoNotFoundError: raise ValueError('Неизвестный часовой пояс IANA.')
             maximum=int(maximum); start=int(start)
             if not 350<maximum<=1000000 or not 0<=start<=maximum: raise ValueError('Недопустимый максимум или начальная репутация.')
-            for key,value in [('timezone',timezone_name),('max_rep',maximum),('start_rep',start)]: i.client.service.set_config(i.guild_id,key,value,i.user.id)
+            for key,value in [('timezone',timezone_name),('max_rep',maximum),('start_rep',start)]: i.client.service.set_config(i.guild_id,key,value,i.user.id,getattr(i,'channel_id',None))
             return 'Общие настройки сохранены.'
         await i.response.send_modal(InputModal('Общие настройки',[('Часовой пояс','Europe/Moscow',True),('Максимум','15000',True),('Начальные очки','10000',True)],save,owner=True))
     @discord.ui.button(label='Голос и лимиты',emoji='🎙️',style=discord.ButtonStyle.primary)
@@ -462,7 +487,7 @@ class SettingsView(discord.ui.View):
             values=[int(rate),int(total),int(solo),int(afk)]
             if any(v<0 or v>1000000 for v in values): raise ValueError('Значения должны быть от 0 до 1000000.')
             i.client.capture(i.guild)
-            for prefix,value in zip(('voice_rate','voice_cap','solo_cap','afk_cap'),values): i.client.service.set_config(i.guild_id,f'{prefix}_{role}',value,i.user.id)
+            for prefix,value in zip(('voice_rate','voice_cap','solo_cap','afk_cap'),values): i.client.service.set_config(i.guild_id,f'{prefix}_{role}',value,i.user.id,getattr(i,'channel_id',None))
             return 'Ставка и лимиты роли обновлены. Коэффициенты 100% / 20% / 5% сохраняются.'
         await i.response.send_modal(InputModal('Голос: ставка и лимиты',[('Роль','normal / vip / support / premium',True),('Очков за минуту группы','2',True),('Общий лимит очков','480',True),('Лимит одиночки','96',True),('Лимит системного AFK','24',True)],save,owner=True))
     @discord.ui.button(label='Сообщения',emoji='💬',style=discord.ButtonStyle.primary)
@@ -472,7 +497,7 @@ class SettingsView(discord.ui.View):
             if role not in ('normal','vip','support','premium'): raise ValueError('Роль: normal, vip, support или premium.')
             rate=int(rate); cooldown=int(cooldown);cap=int(cap)
             if not (0<=rate<=1000000 and 1<=cooldown<=86400 and 0<=cap<=1000000): raise ValueError('Недопустимые значения.')
-            for key,value in [(f'message_rate_{role}',rate),('message_cooldown',cooldown),('message_daily_cap',cap)]: i.client.service.set_config(i.guild_id,key,value,i.user.id)
+            for key,value in [(f'message_rate_{role}',rate),('message_cooldown',cooldown),('message_daily_cap',cap)]: i.client.service.set_config(i.guild_id,key,value,i.user.id,getattr(i,'channel_id',None))
             return 'Настройки сообщений сохранены.'
         await i.response.send_modal(InputModal('Текстовая активность',[('Роль','normal / vip / support / premium',True),('Очков за сообщение','5',True),('Интервал в секундах','60',True),('Суточный лимит сообщений','60',True)],save,owner=True))
     @discord.ui.button(label='Исключения',emoji='🚫',style=discord.ButtonStyle.secondary)
@@ -483,8 +508,8 @@ class SettingsView(discord.ui.View):
                 if any(not x.isdigit() for x in parts): raise ValueError('Введите ID через запятую.')
                 return ','.join(dict.fromkeys(parts))
             channels=parse(channels);roles=parse(roles);i.client.capture(i.guild)
-            i.client.service.set_config(i.guild_id,'excluded_channels',channels,i.user.id)
-            i.client.service.set_config(i.guild_id,'excluded_roles',roles,i.user.id)
+            i.client.service.set_config(i.guild_id,'excluded_channels',channels,i.user.id,getattr(i,'channel_id',None))
+            i.client.service.set_config(i.guild_id,'excluded_roles',roles,i.user.id,getattr(i,'channel_id',None))
             i.client.capture(i.guild)
             return 'Исключения обновлены.'
         await i.response.send_modal(InputModal('Исключения',[('ID каналов через запятую','Пусто — нет исключений',False),('ID ролей через запятую','Пусто — нет исключений',False)],save,owner=True))
@@ -497,7 +522,7 @@ class SettingsView(discord.ui.View):
                 return ','.join(dict.fromkeys(parts))
             value=parse(channels)
             i.client.capture(i.guild)
-            i.client.service.set_config(i.guild_id,'no_points_channels',value,i.user.id)
+            i.client.service.set_config(i.guild_id,'no_points_channels',value,i.user.id,getattr(i,'channel_id',None))
             i.client.capture(i.guild)
             return 'AFK-каналы без начисления сохранены.' if value else 'AFK-каналы без начисления отключены.'
         await i.response.send_modal(InputModal('AFK-канал без начисления',[('ID каналов через запятую','Пусто — начислять как обычно',False)],save,owner=True))
@@ -508,7 +533,7 @@ class SettingsView(discord.ui.View):
             if kind not in ('vip','support','premium'): raise ValueError('Привилегия: vip, support или premium.')
             role=i.guild.get_role(int(role_id)) if role_id else None
             if role_id and (not role or role.managed or role>=i.guild.me.top_role or role.permissions.administrator or role.permissions.manage_roles): raise ValueError('Роль недоступна или имеет опасные права.')
-            i.client.service.set_config(i.guild_id,f'privilege_role_{kind}',role.id if role else 0,i.user.id)
+            i.client.service.set_config(i.guild_id,f'privilege_role_{kind}',role.id if role else 0,i.user.id,getattr(i,'channel_id',None))
             return 'Привязка роли сохранена.'
         await i.response.send_modal(InputModal('Роли привилегий',[('Привилегия','vip / support / premium',True),('ID роли','Пусто — отключить привязку',False)],save,owner=True))
     @discord.ui.button(emoji='↩️',style=discord.ButtonStyle.secondary)
@@ -534,7 +559,7 @@ class AdminPanel(discord.ui.View):
             old=i.client.service.config(i.guild_id,'report_command','active')
             if name==old: return f'Команда отчёта уже называется /{name}.'
             await i.client.install_report_command(i.guild,name,old)
-            i.client.service.set_config(i.guild_id,'report_command',name,i.user.id)
+            i.client.service.set_config(i.guild_id,'report_command',name,i.user.id,getattr(i,'channel_id',None))
             return f'Команда отчёта изменена: /{name}.'
         await i.response.send_modal(InputModal('ACTIVE COMMANDS',
             [('Команда отчёта','Какую команду поставить для отчёта об активности обычных игроков?',True)],
@@ -559,20 +584,20 @@ class Act(app_commands.Group):
     async def give(self,i:discord.Interaction,member:discord.Member,amount:app_commands.Range[int,1,1000000]):
         if not await require(i,'give'): return
         if member.bot: return await i.response.send_message('У ботов нет репутации.',ephemeral=True)
-        delta,new=i.client.service.change(i.guild_id,member.id,amount,'/act give',i.user.id)
+        delta,new=i.client.service.change(i.guild_id,member.id,amount,'/act give',i.user.id,channel=getattr(i,'channel_id',None))
         await answer(i,f'Игроку {member.mention} выдано {fmt_int(delta)} очков репутации · итог {fmt_int(new)}.')
     @app_commands.command(name='delete',description='Списать репутацию')
     async def delete(self,i:discord.Interaction,member:discord.Member,amount:app_commands.Range[int,1,1000000]):
         if not await require(i,'delete'): return
         if member.bot: return await i.response.send_message('У ботов нет репутации.',ephemeral=True)
-        delta,new=i.client.service.change(i.guild_id,member.id,-amount,'/act delete',i.user.id)
+        delta,new=i.client.service.change(i.guild_id,member.id,-amount,'/act delete',i.user.id,channel=getattr(i,'channel_id',None))
         await answer(i,f'У игрока {member.mention} списано {fmt_int(-delta)} очков репутации · итог {fmt_int(new)}.')
     @app_commands.command(name='reset',description='Вернуть базовую репутацию')
     async def reset(self,i:discord.Interaction,member:discord.Member):
         if not await require(i,'reset'): return
         if member.bot: return await i.response.send_message('У ботов нет репутации.',ephemeral=True)
         current=i.client.db.user(i.guild_id,member.id)['rep']; target=int(i.client.service.config(i.guild_id,'start_rep','10000'))
-        delta,new=i.client.service.change(i.guild_id,member.id,target-current,'/act reset',i.user.id)
+        delta,new=i.client.service.change(i.guild_id,member.id,target-current,'/act reset',i.user.id,channel=getattr(i,'channel_id',None))
         if member.id!=i.user.id:
             await give_notice(member,f'{member.mention}, ваши очки репутации обнулены.\nВам вернулись стандартные {fmt_int(new)} очков репутации.')
         await answer(i,f'Обнуление {member.mention} выполнено · базовые очки {fmt_int(new)} · изменение {delta:+}.')
@@ -583,7 +608,7 @@ class Act(app_commands.Group):
         try: seconds=duration_seconds(duration)
         except ValueError as e: return await i.response.send_message(str(e),ephemeral=True)
         i.client.capture(i.guild)
-        result=i.client.service.freeze(i.guild_id,member.id,seconds,i.user.id)
+        result=i.client.service.freeze(i.guild_id,member.id,seconds,i.user.id,'/act freeze',getattr(i,'channel_id',None))
         i.client.capture(i.guild)
         if result:
             row=i.client.db.con.execute('SELECT expires FROM v3_freeze WHERE guild=? AND user=?',(i.guild_id,member.id)).fetchone()
@@ -613,7 +638,7 @@ class Act(app_commands.Group):
         if kind=='normal' and previous=='normal':
             return await answer(i,f'У {member.mention} нет привилегий, которые можно было снять.')
         i.client.capture(i.guild)
-        i.client.service.set_privilege(i.guild_id,member.id,kind,None if seconds is None else time.time()+seconds,i.user.id,reason or '')
+        i.client.service.set_privilege(i.guild_id,member.id,kind,None if seconds is None else time.time()+seconds,i.user.id,reason or ('/act unprev' if kind=='normal' else f'/act {kind}'),getattr(i,'channel_id',None))
         i.client.capture(i.guild)
         if kind=='normal':
             await answer(i,f'У {member.mention} снята привилегия активности {privilege_label(previous)}.')
@@ -652,7 +677,7 @@ class Act(app_commands.Group):
             if r:
                 total_voice+=r['voice_seconds'];total_group+=r['group_seconds'];total_solo+=r['solo_seconds'];total_afk+=r['afk_seconds']
         start=datetime.combine(monday,datetime.min.time(),zone).timestamp(); finish=datetime.combine(monday+timedelta(days=7),datetime.min.time(),zone).timestamp()
-        amounts=i.client.db.con.execute("SELECT COALESCE(SUM(CASE WHEN delta>0 THEN delta ELSE 0 END),0),COALESCE(SUM(CASE WHEN delta<0 THEN delta ELSE 0 END),0) FROM v3_log WHERE guild=? AND user=? AND at>=? AND at<? AND kind IN ('voice','reputation')",(i.guild_id,member.id,start,finish)).fetchone()
+        amounts=i.client.db.con.execute("SELECT COALESCE(SUM(CASE WHEN delta>0 THEN delta ELSE 0 END),0),COALESCE(SUM(CASE WHEN delta<0 THEN delta ELSE 0 END),0) FROM v3_log WHERE guild=? AND user=? AND at>=? AND at<? AND delta IS NOT NULL",(i.guild_id,member.id,start,finish)).fetchone()
         details=(f'Итого за неделю · {format_voice(total_voice)}\n'
                  f'Группа {format_voice(total_group)} · одиночный {format_voice(total_solo)} · AFK {format_voice(total_afk)}\n'
                  f'Начислено {fmt_int(amounts[0])} · списано {fmt_int(-amounts[1])} · изменение {amounts[0]+amounts[1]:+}')
@@ -683,6 +708,7 @@ async def send_report(i,member):
     if member.id != i.user.id and not allowed(i,'report'):
         return await i.response.send_message('Недостаточно прав.',ephemeral=True)
     if member.bot: return await i.response.send_message('У ботов нет репутации.',ephemeral=True)
+    log.info('Отчёт · %s (%s) → %s (%s) · сервер %s',i.user,i.user.id,member,member.id,i.guild_id)
     await i.response.defer(ephemeral=True)
     i.client.capture(i.guild)
     svc=i.client.service; db=i.client.db; row=db.user(i.guild_id,member.id)
@@ -708,6 +734,7 @@ async def send_report(i,member):
         else:
             await i.followup.send(file=file,ephemeral=True)
     except (discord.HTTPException, OSError) as e:
+        log.exception('Не удалось отправить отчёт для %s',member.id)
         await i.followup.send(f"Репутация: {row['rep']}. Ошибка генерации отчёта: {e}",ephemeral=True)
 
 class V3Cog(commands.Cog):
@@ -716,6 +743,7 @@ class V3Cog(commands.Cog):
     @app_commands.guild_only()
     async def panel(self,i:discord.Interaction):
         if not admin(i): return await i.response.send_message('Только для администратора сервера.',ephemeral=True)
+        log.info('Панель /actadmin · %s (%s) · сервер %s',i.user,i.user.id,i.guild_id)
         await i.response.send_message(embed=panel_embed(i.user),view=AdminPanel(),ephemeral=True)
     @app_commands.command(name='actived',description='Отчёт участника для администратора')
     @app_commands.guild_only()

@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
-import hashlib, re, time
+import hashlib, logging, re, time
+
+log = logging.getLogger('activebot.service')
 
 PRIVILEGES = ('normal', 'vip', 'support', 'premium')
 MESSAGE_POINTS = {'normal':5,'vip':7,'support':8,'premium':10}
@@ -65,11 +67,11 @@ class Service:
     def config(self,guild,key,default=None):
         r=self.con.execute('SELECT value FROM v3_config WHERE guild=? AND key=?',(guild,key)).fetchone()
         return r[0] if r else default
-    def set_config(self,guild,key,value,actor):
+    def set_config(self,guild,key,value,actor,channel=None):
         old=self.config(guild,key)
         with self.con:
             self.con.execute('INSERT OR REPLACE INTO v3_config VALUES(?,?,?)',(guild,key,str(value)))
-            self._log(guild,None,'settings',None,old,str(value),key,actor)
+            self._log(guild,None,'settings',None,old,str(value),key,actor,channel)
     def tz(self,guild): return ZoneInfo(self.config(guild,'timezone','UTC'))
     def excluded(self,guild,channel,role_ids):
         channels={s for s in self.config(guild,'excluded_channels','').split(',') if s}
@@ -80,16 +82,19 @@ class Service:
     def day(self,guild,now=None): return datetime.fromtimestamp(self.clock() if now is None else now,timezone.utc).astimezone(self.tz(guild)).date().isoformat()
     def _log(self,guild,user,kind,delta=None,old=None,new=None,reason='',actor=None,channel=None,now=None):
         self.con.execute('INSERT INTO v3_log(guild,user,at,kind,delta,old_value,new_value,reason,actor,channel) VALUES(?,?,?,?,?,?,?,?,?,?)',(guild,user,self.clock() if now is None else now,kind,delta,None if old is None else str(old),None if new is None else str(new),reason,actor,channel))
+        if actor is not None or kind in ('freeze','unfreeze','privilege','privilege_expired','grant','reward_granted','reward_removed','reward_deleted','settings','daily_limit'):
+            log.info('Действие · сервер=%s пользователь=%s тип=%s изменение=%s было=%s стало=%s источник=%s администратор=%s канал=%s',
+                     guild,user,kind,delta,old,new,reason or '—',actor or 'система',channel or '—')
     def _queue(self,guild,user,kind,text):
         self.con.execute('INSERT INTO v3_notice(guild,user,kind,text,created) VALUES(?,?,?,?,?)',(guild,user,kind,text,self.clock()))
     def has(self,guild,user,permission):
         return bool(self.con.execute('SELECT 1 FROM v3_grants WHERE guild=? AND user=? AND permission=?',(guild,user,permission)).fetchone())
-    def grant(self,guild,user,permission,actor,enabled=True):
+    def grant(self,guild,user,permission,actor,enabled=True,channel=None):
         if permission not in PERMISSIONS: raise ValueError('Неизвестное полномочие')
         with self.con:
             if enabled: self.con.execute('INSERT OR REPLACE INTO v3_grants VALUES(?,?,?,?,?)',(guild,user,permission,actor,self.clock()))
             else: self.con.execute('DELETE FROM v3_grants WHERE guild=? AND user=? AND permission=?',(guild,user,permission))
-            self._log(guild,user,'grant',None,not enabled,enabled,permission,actor)
+            self._log(guild,user,'grant',None,not enabled,enabled,permission,actor,channel)
     def privilege(self,guild,user,now=None):
         now=self.clock() if now is None else now
         row=self.con.execute('SELECT kind,created,expires,grantor FROM v3_privileges WHERE guild=? AND user=?',(guild,user)).fetchone()
@@ -109,14 +114,14 @@ class Service:
                 self.privilege(guild,row['user'],now); continue
             result.append(row)
         return result
-    def set_privilege(self,guild,user,kind,expires,actor,reason=''):
+    def set_privilege(self,guild,user,kind,expires,actor,reason='',channel=None):
         if kind not in PRIVILEGES: raise ValueError('Неизвестная привилегия')
         old=self.privilege(guild,user)
         old_kind=old['kind'] if old else 'normal'
         with self.con:
             if kind=='normal': self.con.execute('DELETE FROM v3_privileges WHERE guild=? AND user=?',(guild,user))
             else: self.con.execute('INSERT OR REPLACE INTO v3_privileges VALUES(?,?,?,?,?,?)',(guild,user,kind,self.clock(),expires,actor))
-            self._log(guild,user,'privilege',None,old_kind,kind,reason,actor)
+            self._log(guild,user,'privilege',None,old_kind,kind,reason,actor,channel)
             if kind=='normal':
                 if old_kind!='normal':
                     text=f'💎 Привилегия активности **{privilege_label(old_kind)}** снята.'
@@ -147,7 +152,7 @@ class Service:
         if expires is None:
             return '❄️ Ваша активность временно заморожена.\n♾️ Срок действия: бессрочно.'
         return f'❄️ Ваша активность временно заморожена.\n⏳ Заморозка завершится <t:{int(expires)}:f> ({_msk(expires)}).'
-    def freeze(self,guild,user,seconds,actor):
+    def freeze(self,guild,user,seconds,actor,reason='',channel=None):
         exists=self.frozen(guild,user)
         with self.con:
             if exists and seconds is None:
@@ -155,32 +160,33 @@ class Service:
             else:
                 now=self.clock(); expires=None if seconds is None else now+seconds
                 self.con.execute('INSERT OR REPLACE INTO v3_freeze VALUES(?,?,?,?,?)',(guild,user,now,expires,actor)); result=True
-            self._log(guild,user,'freeze' if result else 'unfreeze',None,exists,result,'',actor)
+            self._log(guild,user,'freeze' if result else 'unfreeze',None,exists,result,reason,actor,channel)
             self._queue(guild,user,'freeze' if result else 'unfreeze',self._freeze_notice(result,expires))
         return result
-    def unfreeze(self,guild,user,actor,reason='panel'):
+    def unfreeze(self,guild,user,actor,reason='panel',channel=None):
         if not self.frozen(guild,user): return False
         with self.con:
             self.con.execute('DELETE FROM v3_freeze WHERE guild=? AND user=?',(guild,user))
-            self._log(guild,user,'unfreeze',None,'frozen','active',reason,actor)
+            self._log(guild,user,'unfreeze',None,'frozen','active',reason,actor,channel)
             self._queue(guild,user,'unfreeze',self._freeze_notice(False,None))
         return True
-    def _change_inside(self,guild,user,delta,reason,actor=None):
+    def _change_inside(self,guild,user,delta,reason,actor=None,channel=None):
         row=self.con.execute('SELECT * FROM users WHERE guild=? AND user=?',(guild,user)).fetchone()
         old=row['rep']; maximum=int(self.config(guild,'max_rep','15000'))
         new=max(0,min(maximum,old+delta)); peak=max(row['peak'],new)
         notified=0 if new>peak/2 else row['notified']
         self.con.execute('UPDATE users SET rep=?,peak=?,notified=? WHERE guild=? AND user=?',(new,peak,notified,guild,user))
-        self._log(guild,user,'reputation',new-old,old,new,reason,actor)
+        kind={'message':'message','inactivity':'inactivity'}.get(reason,'reputation')
+        self._log(guild,user,kind,new-old,old,new,reason,actor,channel)
         if reason=='inactivity' and old>peak/2>=new and not row['notified']:
             self.con.execute('UPDATE users SET notified=1 WHERE guild=? AND user=?',(guild,user))
             self._queue(guild,user,'low_reputation',f'Ваша репутация на сервере Nexoria снижается! Текущая репутация: {new} / {maximum}. Проявляйте активность в текстовых и голосовых каналах.')
         return new-old,new
-    def change(self,guild,user,delta,reason,actor=None,automatic=False):
+    def change(self,guild,user,delta,reason,actor=None,automatic=False,channel=None):
         self.db.user(guild,user)
         if automatic and self.frozen(guild,user): return (0,self.db.user(guild,user)['rep'])
-        with self.con: return self._change_inside(guild,user,delta,reason,actor)
-    def message(self,guild,user,message_id,content,now=None):
+        with self.con: return self._change_inside(guild,user,delta,reason,actor,channel)
+    def message(self,guild,user,message_id,content,now=None,channel=None):
         now=self.clock() if now is None else now; day=self.day(guild,now)
         self.db.user(guild,user)
         digest=hashlib.sha256(content.strip().casefold().encode()).hexdigest() if content else None
@@ -197,7 +203,7 @@ class Service:
             self.con.execute('INSERT INTO v3_message VALUES(?,?,?,?,?,?,?)',(guild,user,message_id,now,day,int(eligible),digest))
             self.con.execute('INSERT OR IGNORE INTO v3_daily_stats(guild,user,day) VALUES(?,?,?)',(guild,user,day))
             self.con.execute('UPDATE v3_daily_stats SET messages=messages+1 WHERE guild=? AND user=? AND day=?',(guild,user,day))
-            awarded=self._change_inside(guild,user,msg_rate,'message')[0] if eligible else 0
+            awarded=self._change_inside(guild,user,msg_rate,'message',channel=channel)[0] if eligible else 0
             if valid_activity:
                 self.con.execute('UPDATE users SET last_active=?,ever_active=1 WHERE guild=? AND user=?',(now,guild,user))
                 self.con.execute('INSERT OR IGNORE INTO v3_observation(guild,user) VALUES(?,?)',(guild,user))

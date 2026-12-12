@@ -33,16 +33,26 @@ class ActiveBot(commands.Bot):
         # Session continuity through an unknown outage cannot be inferred.
         with self.db.con: self.db.con.execute("UPDATE v3_voice_sessions SET record_seconds=MAX(record_seconds,current_seconds),current_seconds=0,connected=0 WHERE connected=1")
     async def setup_hook(self):
-        await self.add_cog(V3Cog(self)); await self.tree.sync(); self.maintenance.start(); self.daily_backup.start()
+        await self.add_cog(V3Cog(self))
+        self.tree.on_error=self.on_app_command_error
+        try:
+            synced=await self.tree.sync()
+            log.info('Глобальные команды синхронизированы: %s', ', '.join(c.name for c in synced) or 'нет')
+        except Exception:
+            log.exception('Не удалось синхронизировать глобальные команды')
+        self.maintenance.start(); self.daily_backup.start()
     async def install_report_command(self,guild,name,old=None):
         async def report(interaction:discord.Interaction, member:discord.Member=None): await send_report(interaction,member or interaction.user)
         old_command=self.tree.get_command(old,type=discord.AppCommandType.chat_input,guild=guild) if old else None
         current=self.tree.get_command(name,type=discord.AppCommandType.chat_input,guild=guild)
         if current and name!=old: raise ValueError('Имя уже используется в этом сервере.')
+        self.tree.copy_global_to(guild=guild)
         if old_command: self.tree.remove_command(old,guild=guild)
         command=app_commands.Command(name=name,description='Личный отчёт об активности',callback=report)
         self.tree.add_command(command,guild=guild,override=True)
-        try: await self.tree.sync(guild=guild)
+        try:
+            synced=await self.tree.sync(guild=guild)
+            log.info('Команды сервера %s синхронизированы: %s', guild.id, ', '.join(c.name for c in synced) or 'нет')
         except Exception:
             self.tree.remove_command(name,guild=guild)
             if old_command: self.tree.add_command(old_command,guild=guild,override=True)
@@ -57,6 +67,25 @@ class ActiveBot(commands.Bot):
             except Exception: log.exception('Не удалось синхронизировать команду отчёта в %s',guild.id)
             self.capture(guild)
         log.info('Запущен как %s',self.user)
+    async def on_app_command_completion(self, interaction, command):
+        log.info('Команда /%s · %s (%s) · сервер %s · канал %s',
+                 command.qualified_name, interaction.user, interaction.user.id,
+                 interaction.guild_id, interaction.channel_id)
+    async def on_app_command_error(self, interaction, error):
+        command=getattr(interaction.command,'qualified_name','неизвестная')
+        log.error('Ошибка команды /%s · %s (%s) · сервер %s: %s',command,interaction.user,
+                  interaction.user.id,interaction.guild_id,error,
+                  exc_info=(type(error),error,error.__traceback__))
+        text='Не удалось выполнить команду. Попробуйте ещё раз.'
+        if isinstance(error,app_commands.CommandOnCooldown):
+            text=f'Подождите {error.retry_after:.1f} с. и повторите команду.'
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(text,ephemeral=True)
+            else:
+                await interaction.response.send_message(text,ephemeral=True)
+        except discord.HTTPException:
+            log.warning('Не удалось сообщить об ошибке команды /%s пользователю %s',command,interaction.user.id)
     async def on_guild_join(self,guild):
         await self.install_report_command(guild,self.service.config(guild.id,'report_command','active'))
     async def on_disconnect(self):
@@ -74,7 +103,7 @@ class ActiveBot(commands.Bot):
         if message.type != discord.MessageType.default: return
         self.capture(message.guild)
         content='' if (message.mention_everyone or len(message.mentions)>=5 or len(message.role_mentions)>=3 or self.service.excluded(message.guild.id,message.channel.id,[role.id for role in message.author.roles])) else message.content
-        self.service.message(message.guild.id,message.author.id,message.id,content)
+        self.service.message(message.guild.id,message.author.id,message.id,content,channel=message.channel.id)
     def capture(self,guild):
         now=time.time()
         prior=self.voice_engine.guilds.get(guild.id,{})

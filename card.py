@@ -1,11 +1,11 @@
-"""Анимированная карточка репутации: фиолетовый фон с переливающимся блеском,
-3D-логотип, объёмные знаки привилегий и полоска, цвет которой совпадает
-с цветом цифр репутации."""
+"""Анимированная карточка репутации: фиолетовый фон, статичный 3D-логотип,
+объёмные знаки привилегий и полоска, цвет которой совпадает с цветом цифр
+репутации."""
 import io
 import math
 import os
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from db import MAX_REP
 
@@ -112,21 +112,14 @@ def side_of(face, color):
     return side
 
 
-def draw_3d(frame, tile, phase):
-    """Вращает логотип на 360°, оставляя его строго на одном месте."""
-    angle = phase * 2 * math.pi
-    cosine = math.cos(angle)
-    width = max(2, int(150 * abs(cosine)))
-    face = tile.resize((width, 150), Image.LANCZOS)
-    if cosine < 0:
-        face = face.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+def draw_3d(frame, tile, phase=0.0):
+    """Ставит логотип на фиксированное место и больше не вращает его."""
+    face = tile.resize((150, 150), Image.LANCZOS)
     side = side_of(face, (102, 44, 172))
-    x = 760 - width // 2
+    x = 760 - 75
     y = 24
-    depth = int(18 * math.sin(angle))
-    step = 1 if depth >= 0 else -1
-    for d in range(abs(depth), 0, -1):
-        frame.alpha_composite(side, (x + step * d, y + abs(d) // 5))
+    for d in range(14, 0, -1):
+        frame.alpha_composite(side, (x + d, y + d // 6))
     frame.alpha_composite(face, (x, y))
 
 
@@ -296,16 +289,7 @@ def privilege_badge(kind, phase=0.0, size=54):
         draw.line(P([(50, 20), (22, 30), (18, 54), (50, 86), (82, 54), (78, 30), (50, 20)]),
                   fill=(235, 253, 255, 130), width=max(2, int(n * 0.01)))
 
-    # переливающийся блик
-    shine = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    shine_draw = ImageDraw.Draw(shine)
-    pos = int((phase * 1.35 % 1.0) * (n * 2)) - n
-    shine_draw.polygon([(pos, 0), (pos + n * 0.20, 0), (pos - n * 0.18, n), (pos - n * 0.40, n)],
-                       fill=(255, 255, 255, 110))
-    shine.putalpha(ImageChops.multiply(shine.getchannel("A"), mask))
-
     badge = Image.alpha_composite(glow_layer, body)
-    badge = Image.alpha_composite(badge, shine)
     badge = badge.rotate(9 * math.sin(phase * math.tau), resample=Image.Resampling.BICUBIC,
                          center=(cx, cy))
     return badge.resize((size, size), Image.Resampling.LANCZOS)
@@ -377,40 +361,6 @@ def emblem(kind, phase):
 
 
 # ---------- Карточка ----------
-STARS = ((66, 62, 1), (128, 36, 1), (842, 48, 1), (808, 154, 1),
-         (54, 214, 1), (846, 302, 1), (92, 436, 1), (760, 438, 1),
-         (420, 42, 1), (612, 72, 1), (330, 158, 1), (836, 356, 1))
-
-
-def sheen(phase):
-    """Мягкий переливающийся блик, проходящий по карточке."""
-    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    band = Image.new("L", (W, H), 0)
-    draw = ImageDraw.Draw(band)
-    center = int((phase * 1.25 % 1.0) * (W + 420)) - 210
-    width = 190
-    for x in range(max(0, center - width), min(W, center + width)):
-        alpha = int(38 * (1 - abs(x - center) / width))
-        if alpha > 0:
-            draw.line((x, 0, x, H), fill=alpha)
-    band = band.filter(ImageFilter.GaussianBlur(28))
-    tint = Image.new("RGBA", (W, H), (188, 150, 255, 0))
-    tint.putalpha(band)
-    overlay.alpha_composite(tint)
-    return overlay
-
-
-def sparkles(phase):
-    """Редкие мерцающие точки, чтобы оформление «переливалось»."""
-    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    for index, (x, y, size) in enumerate(STARS):
-        alpha = int(28 + 78 * (0.5 + 0.5 * math.sin(phase * math.tau * 2 + index * 1.7)))
-        draw.line((x - size, y, x + size, y), fill=(228, 210, 255, alpha), width=1)
-        draw.line((x, y - size, x, y + size), fill=(228, 210, 255, alpha), width=1)
-    return overlay
-
-
 def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privilege=None, messages=0, record=0):
     img = gradient((W, H), (52, 22, 88), (10, 5, 22)).convert("RGBA")
     glow(img, (760, 96), 155, (128, 52, 214), 180)
@@ -458,10 +408,6 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
         mask = Image.new("L", bar.size, 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, bar.width - 1, bar.height - 1), radius=11, fill=255)
         img.paste(bar, (left, top), mask)
-        gloss = Image.new("RGBA", bar.size, (0, 0, 0, 0))
-        ImageDraw.Draw(gloss).rounded_rectangle((2, 2, bar.width - 3, max(4, bar.height // 2)),
-                                                radius=7, fill=(255, 255, 255, 62))
-        img.alpha_composite(gloss, (left, top))
     if privilege == "premium":
         d.text((right - 12, (top + bottom) // 2), "∞", font=font(18, "Bold"),
                fill=(255, 246, 226, 255), anchor="rm")
@@ -491,13 +437,7 @@ def render(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privilege=
     for i in range(FRAMES):
         phase = i / FRAMES
         frame = base.copy()
-        frame.alpha_composite(sheen(phase))
-        frame.alpha_composite(sparkles(phase))
-
-        logo_glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        glow(logo_glow, (760, 100), 125, (130, 60, 220), int(48 + 22 * math.sin(phase * math.tau)))
-        frame.alpha_composite(logo_glow)
-        draw_3d(frame, tile, phase)
+        draw_3d(frame, tile)
 
         if badge_position:
             frame.alpha_composite(privilege_badge(privilege, phase), badge_position)
@@ -532,9 +472,7 @@ def render(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privilege=
 def render_png(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privilege=None, frozen=False, messages=0, record=0):
     mood = mood_for(rep, maximum)
     frame = background(name, rep, thresholds, avatar_bytes, mood, maximum, privilege, messages, record)
-    frame.alpha_composite(sheen(0.35))
-    frame.alpha_composite(sparkles(0.35))
-    draw_3d(frame, server_tile(), 0)
+    draw_3d(frame, server_tile())
     if privilege:
         frame.alpha_composite(privilege_badge(privilege, 0), privilege_badge_position(privilege))
     face = emoji('frozen' if frozen else mood[1], 0)

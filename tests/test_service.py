@@ -39,6 +39,11 @@ class AdditionalTests(unittest.TestCase):
  def test_afk_channels_without_points(self):
   db=DB(':memory:');svc=Service(db);svc.set_config(1,'no_points_channels','55,56',3)
   self.assertTrue(svc.excluded(1,55,[]));self.assertTrue(svc.excluded(1,56,[]));self.assertFalse(svc.excluded(1,57,[]))
+ def test_message_is_logged_with_channel(self):
+  db=DB(':memory:');svc=Service(db)
+  svc.message(1,2,100,'привет',now=1000,channel=55)
+  row=db.con.execute("SELECT * FROM v3_log WHERE kind='message'").fetchone()
+  self.assertIsNotNone(row);self.assertEqual(row['channel'],55);self.assertEqual(row['reason'],'message')
 
 class AtomicTests(unittest.TestCase):
  def test_message_log_failure_rolls_back_message_and_points(self):
