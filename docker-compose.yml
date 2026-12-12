@@ -1,0 +1,15 @@
+services:
+  activebot:
+    build: .
+    container_name: activebot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /data/reputation.db
+      BACKUP_DIR: /data/backups
+    volumes:
+      - activebot_data:/data
+
+volumes:
+  activebot_data:

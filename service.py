@@ -1,0 +1,234 @@
+"""SQLite-backed ActiveBot domain operations; no Discord dependency."""
+from __future__ import annotations
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+import hashlib, re, time
+
+PRIVILEGES = ('normal', 'vip', 'support', 'premium')
+MESSAGE_POINTS = {'normal':5,'vip':7,'support':8,'premium':10}
+DECAY_POINTS = {'normal':200,'vip':150,'support':125,'premium':100}
+PERMISSIONS = {'give','delete','reset','freeze','report','weekly','privileges','logs'}
+DURATION = re.compile(r'^(\d+)([smhd])$')
+PRIVILEGE_LABELS = {'normal':'Обычная','vip':'VIP','support':'Support','premium':'Premium'}
+
+def privilege_label(kind):
+    return PRIVILEGE_LABELS.get(kind, str(kind).title())
+
+def _msk(ts):
+    """Human readable Moscow time for notification bodies."""
+    value = datetime.fromtimestamp(int(ts), timezone.utc)
+    try:
+        value = value.astimezone(ZoneInfo('Europe/Moscow'))
+        return value.strftime('%d.%m.%Y %H:%M МСК')
+    except Exception:
+        return value.strftime('%d.%m.%Y %H:%M UTC')
+
+def duration_seconds(value):
+    if value is None: return None
+    match=DURATION.fullmatch(value.strip().lower())
+    if not match or int(match.group(1))<=0: raise ValueError('Используйте формат 30s, 15m, 2h или 7d.')
+    return int(match.group(1))*{'s':1,'m':60,'h':3600,'d':86400}[match.group(2)]
+
+class Service:
+    def __init__(self, db, clock=time.time):
+        self.db=db; self.con=db.con; self.clock=clock
+        self.con.executescript('''
+        CREATE TABLE IF NOT EXISTS v3_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS v3_limit_events(guild INTEGER,user INTEGER,day TEXT,mode TEXT,reason TEXT,PRIMARY KEY(guild,user,day,mode,reason));
+        CREATE TABLE IF NOT EXISTS v3_config(guild INTEGER,key TEXT,value TEXT NOT NULL,PRIMARY KEY(guild,key));
+        CREATE TABLE IF NOT EXISTS v3_notice(id INTEGER PRIMARY KEY AUTOINCREMENT,guild INTEGER,user INTEGER,kind TEXT,text TEXT,status TEXT NOT NULL DEFAULT 'pending',created REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS v3_grants(guild INTEGER,user INTEGER,permission TEXT,grantor INTEGER,created REAL,PRIMARY KEY(guild,user,permission));
+        CREATE TABLE IF NOT EXISTS v3_privileges(guild INTEGER,user INTEGER,kind TEXT,created REAL,expires REAL,grantor INTEGER,PRIMARY KEY(guild,user));
+        CREATE TABLE IF NOT EXISTS v3_freeze(guild INTEGER,user INTEGER,created REAL,expires REAL,grantor INTEGER,PRIMARY KEY(guild,user));
+        CREATE TABLE IF NOT EXISTS v3_log(id INTEGER PRIMARY KEY AUTOINCREMENT,guild INTEGER NOT NULL,user INTEGER,at REAL NOT NULL,kind TEXT NOT NULL,delta INTEGER,old_value TEXT,new_value TEXT,reason TEXT,actor INTEGER,channel INTEGER);
+        CREATE INDEX IF NOT EXISTS v3_log_guild_time ON v3_log(guild,at);
+        CREATE TABLE IF NOT EXISTS v3_message(guild INTEGER,user INTEGER,message INTEGER,at REAL,day TEXT,credited INTEGER,content_hash TEXT,PRIMARY KEY(guild,message));
+        CREATE INDEX IF NOT EXISTS v3_msg_day ON v3_message(guild,user,day,credited);
+        CREATE TABLE IF NOT EXISTS v3_daily_stats(guild INTEGER,user INTEGER,day TEXT,messages INTEGER NOT NULL DEFAULT 0,voice_seconds REAL NOT NULL DEFAULT 0,group_seconds REAL NOT NULL DEFAULT 0,solo_seconds REAL NOT NULL DEFAULT 0,afk_seconds REAL NOT NULL DEFAULT 0,voice_points TEXT NOT NULL DEFAULT '0',PRIMARY KEY(guild,user,day));
+        CREATE TABLE IF NOT EXISTS v3_report_calls(guild INTEGER,user INTEGER,subject INTEGER,at REAL);
+        CREATE TABLE IF NOT EXISTS v3_reward(guild INTEGER,role INTEGER,threshold INTEGER,name TEXT NOT NULL DEFAULT '',duration INTEGER,remove_below INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(guild,role));
+        CREATE TABLE IF NOT EXISTS v3_reward_state(guild INTEGER,user INTEGER,role INTEGER,eligible INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(guild,user,role));
+        CREATE TABLE IF NOT EXISTS v3_reward_history(guild INTEGER,user INTEGER,role INTEGER,created REAL,expires REAL,removed REAL,PRIMARY KEY(guild,user,role,created));
+        CREATE TABLE IF NOT EXISTS v3_voice_sessions(guild INTEGER,user INTEGER,current_seconds REAL NOT NULL DEFAULT 0,record_seconds REAL NOT NULL DEFAULT 0,connected INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(guild,user));
+        CREATE TABLE IF NOT EXISTS v3_observation(guild INTEGER,user INTEGER,observed_inactive REAL NOT NULL DEFAULT 0,PRIMARY KEY(guild,user));
+        ''')
+        # Preserve legacy rewards and the existing administrators' basic adjustment rights.
+        self.con.execute("INSERT OR IGNORE INTO v3_reward(guild,role,threshold) SELECT guild,role,threshold FROM rewards")
+        migrated=self.con.execute("SELECT 1 FROM v3_meta WHERE key='legacy_admins_migrated'").fetchone()
+        if not migrated:
+            for old in self.con.execute('SELECT guild,user FROM admins').fetchall():
+                for permission in ('give','delete'):
+                    self.con.execute('INSERT OR IGNORE INTO v3_grants VALUES(?,?,?,?,?)',(old['guild'],old['user'],permission,None,self.clock()))
+            self.con.execute("INSERT INTO v3_meta VALUES('legacy_admins_migrated','1')")
+        self.con.commit()
+    def config(self,guild,key,default=None):
+        r=self.con.execute('SELECT value FROM v3_config WHERE guild=? AND key=?',(guild,key)).fetchone()
+        return r[0] if r else default
+    def set_config(self,guild,key,value,actor):
+        old=self.config(guild,key)
+        with self.con:
+            self.con.execute('INSERT OR REPLACE INTO v3_config VALUES(?,?,?)',(guild,key,str(value)))
+            self._log(guild,None,'settings',None,old,str(value),key,actor)
+    def tz(self,guild): return ZoneInfo(self.config(guild,'timezone','UTC'))
+    def excluded(self,guild,channel,role_ids):
+        channels={s for s in self.config(guild,'excluded_channels','').split(',') if s}
+        # AFK-каналы, в которых администратор полностью отключил начисление очков.
+        channels|={s for s in self.config(guild,'no_points_channels','').split(',') if s}
+        roles={s for s in self.config(guild,'excluded_roles','').split(',') if s}
+        return str(channel) in channels or any(str(role) in roles for role in role_ids)
+    def day(self,guild,now=None): return datetime.fromtimestamp(self.clock() if now is None else now,timezone.utc).astimezone(self.tz(guild)).date().isoformat()
+    def _log(self,guild,user,kind,delta=None,old=None,new=None,reason='',actor=None,channel=None,now=None):
+        self.con.execute('INSERT INTO v3_log(guild,user,at,kind,delta,old_value,new_value,reason,actor,channel) VALUES(?,?,?,?,?,?,?,?,?,?)',(guild,user,self.clock() if now is None else now,kind,delta,None if old is None else str(old),None if new is None else str(new),reason,actor,channel))
+    def _queue(self,guild,user,kind,text):
+        self.con.execute('INSERT INTO v3_notice(guild,user,kind,text,created) VALUES(?,?,?,?,?)',(guild,user,kind,text,self.clock()))
+    def has(self,guild,user,permission):
+        return bool(self.con.execute('SELECT 1 FROM v3_grants WHERE guild=? AND user=? AND permission=?',(guild,user,permission)).fetchone())
+    def grant(self,guild,user,permission,actor,enabled=True):
+        if permission not in PERMISSIONS: raise ValueError('Неизвестное полномочие')
+        with self.con:
+            if enabled: self.con.execute('INSERT OR REPLACE INTO v3_grants VALUES(?,?,?,?,?)',(guild,user,permission,actor,self.clock()))
+            else: self.con.execute('DELETE FROM v3_grants WHERE guild=? AND user=? AND permission=?',(guild,user,permission))
+            self._log(guild,user,'grant',None,not enabled,enabled,permission,actor)
+    def privilege(self,guild,user,now=None):
+        now=self.clock() if now is None else now
+        row=self.con.execute('SELECT kind,created,expires,grantor FROM v3_privileges WHERE guild=? AND user=?',(guild,user)).fetchone()
+        if row and row['expires'] is not None and row['expires']<=now:
+            with self.con:
+                self.con.execute('DELETE FROM v3_privileges WHERE guild=? AND user=?',(guild,user))
+                self._log(guild,user,'privilege_expired',None,row['kind'],'normal')
+                self._queue(guild,user,'privilege_expired',f'⌛ Срок привилегии активности **{privilege_label(row["kind"])}** истёк.')
+            return None
+        return row
+    def privileges(self,guild,now=None):
+        """All active privileges of a guild, expired rows are cleaned lazily."""
+        now=self.clock() if now is None else now
+        result=[]
+        for row in self.con.execute('SELECT kind,created,expires,grantor,user FROM v3_privileges WHERE guild=?',(guild,)).fetchall():
+            if row['expires'] is not None and row['expires']<=now:
+                self.privilege(guild,row['user'],now); continue
+            result.append(row)
+        return result
+    def set_privilege(self,guild,user,kind,expires,actor,reason=''):
+        if kind not in PRIVILEGES: raise ValueError('Неизвестная привилегия')
+        old=self.privilege(guild,user)
+        old_kind=old['kind'] if old else 'normal'
+        with self.con:
+            if kind=='normal': self.con.execute('DELETE FROM v3_privileges WHERE guild=? AND user=?',(guild,user))
+            else: self.con.execute('INSERT OR REPLACE INTO v3_privileges VALUES(?,?,?,?,?,?)',(guild,user,kind,self.clock(),expires,actor))
+            self._log(guild,user,'privilege',None,old_kind,kind,reason,actor)
+            if kind=='normal':
+                if old_kind!='normal':
+                    text=f'💎 Привилегия активности **{privilege_label(old_kind)}** снята.'
+                    if reason: text+=f'\n📝 Причина: {reason}'
+                    self._queue(guild,user,'privilege',text)
+            else:
+                text=f'👑 **Администратор сервера Nexoria** — выдал вам привилегию активности **{privilege_label(kind)}**.'
+                if expires:
+                    text+=f'\n⏳ Действует до <t:{int(expires)}:f> (<t:{int(expires)}:R>).\n🎉 Поздравляем! Привилегия уже активна.'
+                else:
+                    text+='\n♾️ Срок действия: бессрочно.'
+                self._queue(guild,user,'privilege',text)
+    def role(self,guild,user,now=None):
+        p=self.privilege(guild,user,now); return p['kind'] if p else 'normal'
+    def frozen(self,guild,user,now=None):
+        now=self.clock() if now is None else now
+        r=self.con.execute('SELECT * FROM v3_freeze WHERE guild=? AND user=?',(guild,user)).fetchone()
+        if r and r['expires'] is not None and r['expires']<=now:
+            with self.con:
+                self.con.execute('DELETE FROM v3_freeze WHERE guild=? AND user=?',(guild,user))
+                self._log(guild,user,'unfreeze',None,'frozen','active','expired')
+                self._queue(guild,user,'unfreeze','🔥 Срок заморозки вашей репутации истёк. Начисления снова активны.')
+            return False
+        return bool(r)
+    def _freeze_notice(self,result,expires):
+        if not result:
+            return '🔥 Ваша активность разморожена. Начисление и списание репутации снова работает.'
+        if expires is None:
+            return '❄️ Ваша активность временно заморожена.\n♾️ Срок действия: бессрочно.'
+        return f'❄️ Ваша активность временно заморожена.\n⏳ Заморозка завершится <t:{int(expires)}:f> ({_msk(expires)}).'
+    def freeze(self,guild,user,seconds,actor):
+        exists=self.frozen(guild,user)
+        with self.con:
+            if exists and seconds is None:
+                self.con.execute('DELETE FROM v3_freeze WHERE guild=? AND user=?',(guild,user)); result=False; expires=None
+            else:
+                now=self.clock(); expires=None if seconds is None else now+seconds
+                self.con.execute('INSERT OR REPLACE INTO v3_freeze VALUES(?,?,?,?,?)',(guild,user,now,expires,actor)); result=True
+            self._log(guild,user,'freeze' if result else 'unfreeze',None,exists,result,'',actor)
+            self._queue(guild,user,'freeze' if result else 'unfreeze',self._freeze_notice(result,expires))
+        return result
+    def unfreeze(self,guild,user,actor,reason='panel'):
+        if not self.frozen(guild,user): return False
+        with self.con:
+            self.con.execute('DELETE FROM v3_freeze WHERE guild=? AND user=?',(guild,user))
+            self._log(guild,user,'unfreeze',None,'frozen','active',reason,actor)
+            self._queue(guild,user,'unfreeze',self._freeze_notice(False,None))
+        return True
+    def _change_inside(self,guild,user,delta,reason,actor=None):
+        row=self.con.execute('SELECT * FROM users WHERE guild=? AND user=?',(guild,user)).fetchone()
+        old=row['rep']; maximum=int(self.config(guild,'max_rep','15000'))
+        new=max(0,min(maximum,old+delta)); peak=max(row['peak'],new)
+        notified=0 if new>peak/2 else row['notified']
+        self.con.execute('UPDATE users SET rep=?,peak=?,notified=? WHERE guild=? AND user=?',(new,peak,notified,guild,user))
+        self._log(guild,user,'reputation',new-old,old,new,reason,actor)
+        if reason=='inactivity' and old>peak/2>=new and not row['notified']:
+            self.con.execute('UPDATE users SET notified=1 WHERE guild=? AND user=?',(guild,user))
+            self._queue(guild,user,'low_reputation',f'Ваша репутация на сервере Nexoria снижается! Текущая репутация: {new} / {maximum}. Проявляйте активность в текстовых и голосовых каналах.')
+        return new-old,new
+    def change(self,guild,user,delta,reason,actor=None,automatic=False):
+        self.db.user(guild,user)
+        if automatic and self.frozen(guild,user): return (0,self.db.user(guild,user)['rep'])
+        with self.con: return self._change_inside(guild,user,delta,reason,actor)
+    def message(self,guild,user,message_id,content,now=None):
+        now=self.clock() if now is None else now; day=self.day(guild,now)
+        self.db.user(guild,user)
+        digest=hashlib.sha256(content.strip().casefold().encode()).hexdigest() if content else None
+        is_frozen=self.frozen(guild,user,now)
+        role=self.role(guild,user,now)
+        msg_rate=int(self.config(guild,f'message_rate_{role}',str(self.db.get(guild,'msg_points') if role=='normal' else MESSAGE_POINTS[role])))
+        with self.con:
+            if self.con.execute('SELECT 1 FROM v3_message WHERE guild=? AND message=?',(guild,message_id)).fetchone(): return 0
+            last=self.con.execute('SELECT at FROM v3_message WHERE guild=? AND user=? AND credited=1 ORDER BY at DESC LIMIT 1',(guild,user)).fetchone()
+            count=self.con.execute('SELECT COUNT(*) FROM v3_message WHERE guild=? AND user=? AND day=? AND credited=1',(guild,user,day)).fetchone()[0]
+            duplicate=digest and self.con.execute('SELECT 1 FROM v3_message WHERE guild=? AND user=? AND content_hash=? AND at>? LIMIT 1',(guild,user,digest,now-86400)).fetchone()
+            valid_activity=bool(content and content.strip() and not duplicate)
+            eligible=bool(valid_activity and (not last or now-last[0]>=int(self.config(guild,'message_cooldown','60'))) and count<int(self.config(guild,'message_daily_cap','60')) and not is_frozen)
+            self.con.execute('INSERT INTO v3_message VALUES(?,?,?,?,?,?,?)',(guild,user,message_id,now,day,int(eligible),digest))
+            self.con.execute('INSERT OR IGNORE INTO v3_daily_stats(guild,user,day) VALUES(?,?,?)',(guild,user,day))
+            self.con.execute('UPDATE v3_daily_stats SET messages=messages+1 WHERE guild=? AND user=? AND day=?',(guild,user,day))
+            awarded=self._change_inside(guild,user,msg_rate,'message')[0] if eligible else 0
+            if valid_activity:
+                self.con.execute('UPDATE users SET last_active=?,ever_active=1 WHERE guild=? AND user=?',(now,guild,user))
+                self.con.execute('INSERT OR IGNORE INTO v3_observation(guild,user) VALUES(?,?)',(guild,user))
+                self.con.execute('UPDATE v3_observation SET observed_inactive=0 WHERE guild=? AND user=?',(guild,user))
+        return awarded
+    def observe_inactivity(self,guild,user,elapsed,active):
+        if elapsed<=0 or self.frozen(guild,user): return None
+        self.db.user(guild,user)
+        role=self.role(guild,user)
+        with self.con:
+            self.con.execute('INSERT OR IGNORE INTO v3_observation(guild,user) VALUES(?,?)',(guild,user))
+            if active: self.con.execute('UPDATE v3_observation SET observed_inactive=0 WHERE guild=? AND user=?',(guild,user)); return None
+            row=self.con.execute('SELECT observed_inactive FROM v3_observation WHERE guild=? AND user=?',(guild,user)).fetchone()
+            value=row[0]+elapsed; periods=int(value//86400)
+            self.con.execute('UPDATE v3_observation SET observed_inactive=? WHERE guild=? AND user=?',(value-periods*86400,guild,user))
+            return self._change_inside(guild,user,-DECAY_POINTS[role]*periods,'inactivity') if periods else None
+
+    def voice_interval(self,guild,user,start,end,mode):
+        if end<=start: return
+        zone=self.tz(guild); cur=datetime.fromtimestamp(start,timezone.utc); stop=datetime.fromtimestamp(end,timezone.utc)
+        with self.con:
+            self.con.execute('INSERT OR IGNORE INTO v3_voice_sessions(guild,user) VALUES(?,?)',(guild,user))
+            while cur<stop:
+                day=cur.astimezone(zone).date()
+                boundary=datetime.combine(day+timedelta(days=1),datetime.min.time(),zone).astimezone(timezone.utc)
+                finish=min(stop,boundary); seconds=(finish-cur).total_seconds()
+                field={'group':'group_seconds','solo':'solo_seconds','afk':'afk_seconds'}[mode]
+                self.con.execute('INSERT OR IGNORE INTO v3_daily_stats(guild,user,day) VALUES(?,?,?)',(guild,user,day.isoformat()))
+                self.con.execute(f'UPDATE v3_daily_stats SET voice_seconds=voice_seconds+?,{field}={field}+? WHERE guild=? AND user=? AND day=?',(seconds,seconds,guild,user,day.isoformat()))
+                self.con.execute('UPDATE v3_voice_sessions SET current_seconds=current_seconds+?,connected=1 WHERE guild=? AND user=?',(seconds,guild,user))
+                cur=finish
+    def voice_leave(self,guild,user):
+        with self.con:
+            self.con.execute('UPDATE v3_voice_sessions SET record_seconds=MAX(record_seconds,current_seconds),current_seconds=0,connected=0 WHERE guild=? AND user=?',(guild,user))
