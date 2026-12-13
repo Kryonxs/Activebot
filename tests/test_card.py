@@ -1,5 +1,5 @@
 import unittest
-from card import mood_for, render, reputation_colors
+from card import display_rep, mood_for, render, reputation_colors
 from PIL import Image
 class CardTests(unittest.TestCase):
  def test_boundaries(self):
@@ -13,3 +13,9 @@ class CardTests(unittest.TestCase):
  def test_frozen_gif(self):
   result=render('user',0,[],frozen=True)
   self.assertEqual(Image.open(result).format,'GIF')
+ def test_premium_ignores_low_reputation(self):
+  self.assertEqual(display_rep(0,15000,'premium'),15000)
+  self.assertEqual(display_rep(0,15000,'vip'),0)
+  shown=display_rep(0,15000,'premium')
+  self.assertEqual(reputation_colors(shown,15000)[0],(118,238,156))
+  self.assertEqual(mood_for(shown,15000)[1],'delight')

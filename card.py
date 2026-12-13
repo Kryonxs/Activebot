@@ -56,6 +56,11 @@ def mood_for(rep, maximum=MAX_REP):
     return next(m for m in MOODS if scaled >= m[0])
 
 
+def display_rep(rep, maximum=MAX_REP, privilege=None):
+    """Premium показывает полную шкалу и весёлое настроение независимо от фактической репутации."""
+    return maximum if privilege == "premium" else rep
+
+
 def font(size, style="Bold"):
     f = ImageFont.truetype(os.path.join(HERE, "fonts", "Montserrat.ttf"), size)
     f.set_variation_by_name(style)
@@ -558,7 +563,7 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
     # мягкая цветная полоска-акцент под шапкой
     d.rounded_rectangle((54, 183, 214, 186), radius=2, fill=accent + (150,))
 
-    text_color, light, dark = reputation_colors(rep, maximum)
+    text_color, light, dark = reputation_colors(display_rep(rep, maximum, privilege), maximum)
     if privilege == "premium":
         d.text((54, 180), "∞", font=font(70, "ExtraBold"), fill=privilege_color("premium"))
     else:
@@ -604,7 +609,7 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
 
 def render(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privilege=None, frozen=False, messages=0, record=0):
     """Возвращает GIF в памяти."""
-    mood = mood_for(rep, maximum)
+    mood = mood_for(display_rep(rep, maximum, privilege), maximum)
     base = background(name, rep, thresholds, avatar_bytes, mood, maximum, privilege, messages, record)
     tile = server_tile()
     center = ((BAR[0] + BAR[2]) // 2, BAR[1] - 75)
@@ -619,7 +624,7 @@ def render(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privilege=
         if badge_position:
             frame.alpha_composite(privilege_badge(privilege, phase), badge_position)
 
-        if scaled_rep(rep, maximum) <= 350:
+        if scaled_rep(display_rep(rep, maximum, privilege), maximum) <= 350:
             pulse = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             glow(pulse, (150, 218), 92, (255, 45, 45), int(20 + 20 * math.sin(phase * math.tau)))
             frame.alpha_composite(pulse)
@@ -647,7 +652,7 @@ def render(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privilege=
 
 
 def render_png(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privilege=None, frozen=False, messages=0, record=0):
-    mood = mood_for(rep, maximum)
+    mood = mood_for(display_rep(rep, maximum, privilege), maximum)
     frame = background(name, rep, thresholds, avatar_bytes, mood, maximum, privilege, messages, record)
     draw_3d(frame, server_tile())
     if privilege:
