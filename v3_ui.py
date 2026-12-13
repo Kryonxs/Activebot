@@ -599,7 +599,10 @@ class Act(app_commands.Group):
         current=i.client.db.user(i.guild_id,member.id)['rep']; target=int(i.client.service.config(i.guild_id,'start_rep','10000'))
         delta,new=i.client.service.change(i.guild_id,member.id,target-current,'/act reset',i.user.id,channel=getattr(i,'channel_id',None))
         if member.id!=i.user.id:
-            await give_notice(member,f'{member.mention}, ваши очки репутации обнулены.\nВам вернулись стандартные {fmt_int(new)} очков репутации.')
+            await give_notice(member,
+                              f'**Репутация обнулена**\n'
+                              f'> Участник: {member.mention}\n'
+                              f'> Стандартные очки: `{fmt_int(new)}`')
         await answer(i,f'Обнуление {member.mention} выполнено · базовые очки {fmt_int(new)} · изменение {delta:+}.')
     @app_commands.command(name='freeze',description='Заморозить или разморозить репутацию')
     async def freeze(self,i:discord.Interaction,member:discord.Member,duration:str=None):

@@ -1,7 +1,10 @@
 """Анимированная карточка репутации: фиолетовый фон, статичный 3D-логотип,
 объёмные знаки привилегий и полоска, цвет которой совпадает с цветом цифр
 репутации."""
+import base64
+import functools
 import io
+import json
 import math
 import os
 
@@ -80,6 +83,154 @@ def glow(img, xy, radius, color, alpha):
     x, y = xy
     ImageDraw.Draw(layer).ellipse((x - radius, y - radius, x + radius, y + radius), fill=alpha)
     img.paste(color, (0, 0), layer.filter(ImageFilter.GaussianBlur(radius * 0.6)))
+
+
+# ---------- 3D-корона VIP из Blockbench-модели ----------
+CROWN_PATH = os.path.join(HERE, "assets", "vip_crown.bbmodel")
+CROWN_FACES = {
+    "north": ([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], (0, 0, -1)),
+    "south": ([(1, 0, 1), (0, 0, 1), (0, 1, 1), (1, 1, 1)], (0, 0, 1)),
+    "west":  ([(0, 0, 1), (0, 0, 0), (0, 1, 0), (0, 1, 1)], (-1, 0, 0)),
+    "east":  ([(1, 0, 0), (1, 0, 1), (1, 1, 1), (1, 1, 0)], (1, 0, 0)),
+    "up":    ([(0, 1, 0), (1, 1, 0), (1, 1, 1), (0, 1, 1)], (0, 1, 0)),
+    "down":  ([(0, 0, 1), (1, 0, 1), (1, 0, 0), (0, 0, 0)], (0, -1, 0)),
+}
+CROWN_SHADE = {"up": 1.22, "down": 0.60, "north": 1.02, "south": 0.88,
+               "east": 0.94, "west": 0.78}
+
+
+def _uv_color(texture, uv):
+    """Средний цвет UV-области текстуры — им заливается грань куба."""
+    u1, v1, u2, v2 = uv
+    tw, th = texture.size
+    x1 = max(0, min(tw, int(round(min(u1, u2)))))
+    x2 = max(0, min(tw, int(round(max(u1, u2)))))
+    y1 = max(0, min(th, int(round(min(v1, v2)))))
+    y2 = max(0, min(th, int(round(max(v1, v2)))))
+    if x2 <= x1 or y2 <= y1:
+        return (217, 138, 28, 255)
+    crop = texture.crop((x1, y1, x2, y2))
+    pixels = [p for p in crop.get_flattened_data() if p[3] > 10]
+    if not pixels:
+        return (217, 138, 28, 255)
+    count = len(pixels)
+    return tuple(sum(p[c] for p in pixels) // count for c in range(4))
+
+
+@functools.lru_cache(maxsize=1)
+def crown_model():
+    """Кубы, повороты и цвета граней 3D-короны из assets/vip_crown.bbmodel."""
+    try:
+        with open(CROWN_PATH, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    texture = None
+    for item in data.get("textures", []):
+        source = item.get("source", "")
+        if source.startswith("data:"):
+            raw = base64.b64decode(source.split(",", 1)[1])
+            texture = Image.open(io.BytesIO(raw)).convert("RGBA")
+            break
+    if texture is None:
+        texture = Image.new("RGBA", (16, 16), (217, 138, 28, 255))
+    cubes = []
+    for element in data.get("elements", []):
+        x1, y1, z1 = element["from"]
+        x2, y2, z2 = element["to"]
+        origin = element.get("origin", (0, 0, 0))
+        rotation = element.get("rotation", (0, 0, 0))
+        yaw = rotation[1] if len(rotation) > 1 else 0
+        for key, (points, normal) in CROWN_FACES.items():
+            color = _uv_color(texture, element["faces"][key]["uv"])
+            shade = CROWN_SHADE[key]
+            color = (min(255, int(color[0] * shade)), min(255, int(color[1] * shade)),
+                     min(255, int(color[2] * shade)), color[3])
+            cubes.append((x1, y1, z1, x2, y2, z2, origin, yaw, points, normal, color))
+    return cubes
+
+
+def _rotate_crown_y(point, degrees, origin=(0, 0, 0)):
+    x, y, z = point
+    ox, oy, oz = origin
+    angle = math.radians(degrees)
+    cos, sin = math.cos(angle), math.sin(angle)
+    x, z = x - ox, z - oz
+    return ox + x * cos - z * sin, y, oz + x * sin + z * cos
+
+
+def _rotate_crown_vector(vector, degrees):
+    x, y, z = vector
+    angle = math.radians(degrees)
+    cos, sin = math.cos(angle), math.sin(angle)
+    return x * cos - z * sin, y, x * sin + z * cos
+
+
+def _crown_project(point, yaw, pitch):
+    x, y, z = point
+    angle = math.radians(yaw)
+    cos, sin = math.cos(angle), math.sin(angle)
+    x, z = x * cos - z * sin, x * sin + z * cos
+    angle = math.radians(pitch)
+    cos, sin = math.cos(angle), math.sin(angle)
+    return x, y * cos - z * sin, y * sin + z * cos
+
+
+@functools.lru_cache(maxsize=96)
+def crown_frame(index, size=58, pitch=-2.0, yaw_base=22.0, zoom=0.98):
+    """Один кадр короны: медленный поворот вокруг вертикали и лёгкое покачивание."""
+    cubes = crown_model()
+    if not cubes:
+        return Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    yaw = yaw_base + 8.0 * math.sin(index / FRAMES * math.tau)
+    faces = []
+    for x1, y1, z1, x2, y2, z2, origin, rot, points, normal, color in cubes:
+        view_normal = _crown_project(
+            _rotate_crown_vector(normal, rot) if rot else normal, yaw, pitch)
+        if view_normal[2] >= -0.001:
+            continue
+        corners = []
+        for fx, fy, fz in points:
+            point = (x2 if fx else x1, y2 if fy else y1, z2 if fz else z1)
+            if rot:
+                point = _rotate_crown_y(point, rot, origin)
+            corners.append(_crown_project(point, yaw, pitch))
+        depth = sum(p[2] for p in corners) / 4
+        faces.append((depth, corners, color))
+    if not faces:
+        return Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    xs = [p[0] for _, corners, _ in faces for p in corners]
+    ys = [p[1] for _, corners, _ in faces for p in corners]
+    min_x, max_x, min_y, max_y = min(xs), max(xs), min(ys), max(ys)
+    hi = size * 4
+    scale = (hi * zoom) / max(max_x - min_x, max_y - min_y, 0.001)
+    offset_x = hi / 2 - (min_x + max_x) / 2 * scale
+    offset_y = hi / 2 + (min_y + max_y) / 2 * scale
+
+    def screen(point):
+        return point[0] * scale + offset_x, -point[1] * scale + offset_y
+
+    faces.sort(key=lambda item: item[0], reverse=True)
+    canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    for _, corners, color in faces:
+        draw.polygon([screen(p) for p in corners], fill=color,
+                     outline=(52, 32, 4, 70), width=max(1, hi // 220))
+    return canvas.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def emerald_asset(size):
+    """Пиксельный изумруд из assets/emerald.png, очищенный от белого фона."""
+    path = os.path.join(HERE, "assets", "emerald.png")
+    try:
+        image = Image.open(path).convert("RGBA")
+    except OSError:
+        return Image.new("RGBA", size, (0, 0, 0, 0))
+    image.thumbnail(size, Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", size, (0, 0, 0, 0))
+    canvas.alpha_composite(image, ((size[0] - image.width) // 2,
+                                   (size[1] - image.height) // 2))
+    return canvas
 
 
 # ---------- 3D-значок ----------
@@ -218,7 +369,7 @@ def privilege_text(kind):
     label = kind.upper()
     if kind != "premium":
         multiplier = {"vip": 1.4, "support": 1.6}.get(kind, 1)
-        label += f"  ×{multiplier:g}"
+        label += f" ×{multiplier:g}"
     return label
 
 
@@ -226,26 +377,67 @@ def privilege_color(kind):
     return PRIVILEGE_STYLE.get(kind, {"text": (255, 255, 255)})["text"]
 
 
-def privilege_badge_position(kind, size=54):
-    width = font(21).getlength(privilege_text(kind))
-    return int(W - 56 - width - size - 10), 270
+BADGE_SIZE = {"vip": (72, 72), "premium": (64, 78), "support": (58, 58)}
 
 
-def privilege_badge(kind, phase=0.0, size=54):
-    """Анимированный объёмный знак: корона VIP, молния Premium или щит Support."""
-    style = PRIVILEGE_STYLE.get(kind, PRIVILEGE_STYLE["support"])
+def privilege_badge_size(kind):
+    return BADGE_SIZE.get(kind, (54, 54))
+
+
+def privilege_layout(kind):
+    """Единая геометрия плашки привилегии: иконка + подпись."""
+    text_width = int(font(21).getlength(privilege_text(kind)))
+    icon_w, icon_h = privilege_badge_size(kind)
+    pad_left, gap, pad_right = 14, 10, 16
+    width = pad_left + icon_w + gap + text_width + pad_right
+    height = max(icon_h + 12, 66)
+    return W - 46 - width, 258, width, height, icon_w, icon_h
+
+
+def privilege_badge_position(kind):
+    x, y, _, height, _, icon_h = privilege_layout(kind)
+    return x + 14, y + (height - icon_h) // 2
+
+
+def privilege_badge(kind, phase=0.0):
+    """Живые знаки привилегий: 3D-корона VIP, изумруд Premium и щит Support."""
+    icon_w, icon_h = privilege_badge_size(kind)
+    pulse = 0.5 + 0.5 * math.sin(phase * math.tau)
+    canvas = Image.new("RGBA", (icon_w, icon_h), (0, 0, 0, 0))
+
+    if kind == "vip":
+        halo = Image.new("RGBA", (icon_w, icon_h), (0, 0, 0, 0))
+        ImageDraw.Draw(halo).ellipse((4, 8, icon_w - 4, icon_h - 6),
+                                     fill=(255, 205, 60, int(28 + 30 * pulse)))
+        canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(7)))
+        index = int(round(phase * FRAMES)) % FRAMES
+        bob = int(round(1.5 * math.sin(phase * math.tau)))
+        canvas.alpha_composite(crown_frame(index, icon_w), (0, bob))
+        return canvas
+
+    if kind == "premium":
+        halo = Image.new("RGBA", (icon_w, icon_h), (0, 0, 0, 0))
+        ImageDraw.Draw(halo).ellipse((5, 7, icon_w - 5, icon_h - 7),
+                                     fill=(36, 220, 150, int(30 + 36 * pulse)))
+        canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(8)))
+        emerald = emerald_asset((50, 62))
+        scale = 1.0 + 0.035 * math.sin(phase * math.tau)
+        emerald = emerald.resize((max(1, int(emerald.width * scale)),
+                                  max(1, int(emerald.height * scale))),
+                                 Image.Resampling.LANCZOS)
+        float_y = int(round(2 * math.sin(phase * math.tau)))
+        canvas.alpha_composite(emerald, ((icon_w - emerald.width) // 2,
+                                         (icon_h - emerald.height) // 2 + float_y))
+        return canvas
+
+    # Support — объёмный щит, как и раньше.
+    style = PRIVILEGE_STYLE["support"]
     top, bottom = style["top"], style["bottom"]
     edge, glow_color = style["edge"], style["glow"]
     scale = 6
-    n = size * scale
+    n = 58 * scale
     cx = cy = n / 2
-
-    if kind == "vip":
-        points = [(8, 78), (8, 26), (28, 46), (50, 14), (72, 46), (92, 26), (92, 78)]
-    elif kind == "premium":
-        points = [(30, 8), (70, 8), (94, 32), (78, 92), (22, 92), (6, 32)]
-    else:
-        points = [(50, 4), (92, 18), (86, 58), (50, 96), (14, 58), (8, 18)]
+    points = [(50, 4), (92, 18), (86, 58), (50, 96), (14, 58), (8, 18)]
 
     def P(items):
         return [(x / 100 * n, y / 100 * n) for x, y in items]
@@ -253,56 +445,21 @@ def privilege_badge(kind, phase=0.0, size=54):
     shape_points = P(points)
     mask = Image.new("L", (n, n), 0)
     ImageDraw.Draw(mask).polygon(shape_points, fill=255)
-
-    # мягкое свечение под знаком
     glow_layer = Image.new("RGBA", (n, n), (0, 0, 0, 0))
     ImageDraw.Draw(glow_layer).polygon(shape_points, fill=glow_color + (255,))
     glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(n * 0.055))
-
-    # объёмная градиентная заливка
     body = Image.new("RGBA", (n, n), (0, 0, 0, 0))
     body.paste(gradient((n, n), top, bottom).convert("RGBA"), (0, 0), mask)
     draw = ImageDraw.Draw(body)
     draw.line(shape_points + [shape_points[0]], fill=edge + (235,), width=max(2, int(n * 0.018)))
-
-    # блик по верхней кромке и мягкая тень по нижней
-    inner = [(cx + (x - cx) * 0.80, cy + (y - cy) * 0.80) for x, y in shape_points]
-    draw.line(inner + [inner[0]], fill=(255, 255, 255, 70), width=max(1, int(n * 0.008)))
-    lower = [(cx + (x - cx) * 0.94, cy + (y - cy) * 0.94) for x, y in shape_points]
-    draw.line(lower[-2:] + lower[:2], fill=(80, 30, 0, 55), width=max(1, int(n * 0.01)))
-
-    if kind == "vip":
-        draw.line(P([(9, 62), (91, 62)]), fill=(140, 80, 0, 120), width=max(2, int(n * 0.012)))
-        for x, y, r in ((16, 18, 8), (50, 8, 9), (84, 18, 8), (28, 70, 5), (50, 72, 6), (72, 70, 5)):
-            px, py = P([(x, y)])[0]
-            draw.ellipse((px - r * scale / 2, py - r * scale / 2,
-                          px + r * scale / 2, py + r * scale / 2),
-                         fill=(255, 252, 220, 255), outline=(170, 100, 10, 255))
-    elif kind == "premium":
-        pulse = 0.5 + 0.5 * math.sin(phase * math.tau)
-        draw.polygon(P([(33, 15), (67, 15), (82, 35), (18, 35)]), fill=(186, 255, 218, 235))
-        draw.polygon(P([(33, 15), (50, 35), (18, 35)]), fill=(145, 252, 196, 220))
-        draw.polygon(P([(67, 15), (82, 35), (50, 35)]), fill=(112, 240, 178, 220))
-        draw.polygon(P([(18, 35), (82, 35), (68, 72), (32, 72)]), fill=(34, 205, 137, 235))
-        draw.polygon(P([(32, 72), (68, 72), (50, 88)]), fill=(6, 150, 99, 245))
-        draw.line(P([(18, 35), (32, 72), (50, 88), (68, 72), (82, 35), (50, 35), (18, 35)]),
-                  fill=(220, 255, 236, 225), width=max(2, int(n * 0.012)))
-        draw.line(P([(33, 15), (50, 35), (67, 15)]), fill=(230, 255, 242, 210),
-                  width=max(1, int(n * 0.007)))
-        # мягкое пульсирующее ядро изумруда вместо блика
-        core_alpha = int(30 + 70 * pulse)
-        draw.polygon(P([(50, 36), (66, 53), (50, 70), (34, 53)]), fill=(225, 255, 240, core_alpha))
-        draw.polygon(P([(50, 42), (59, 53), (50, 64), (41, 53)]), fill=(245, 255, 250, core_alpha // 2))
-    else:
-        draw.line(P([(50, 10), (50, 88)]), fill=(235, 253, 255, 200), width=max(3, int(n * 0.02)))
-        draw.line(P([(16, 44), (50, 52), (84, 44)]), fill=(235, 253, 255, 180), width=max(2, int(n * 0.016)))
-        draw.line(P([(50, 20), (22, 30), (18, 54), (50, 86), (82, 54), (78, 30), (50, 20)]),
-                  fill=(235, 253, 255, 130), width=max(2, int(n * 0.01)))
-
+    draw.line(P([(50, 10), (50, 88)]), fill=(235, 253, 255, 200), width=max(3, int(n * 0.02)))
+    draw.line(P([(16, 44), (50, 52), (84, 44)]), fill=(235, 253, 255, 180), width=max(2, int(n * 0.016)))
+    draw.line(P([(50, 20), (22, 30), (18, 54), (50, 86), (82, 54), (78, 30), (50, 20)]),
+              fill=(235, 253, 255, 130), width=max(2, int(n * 0.01)))
     badge = Image.alpha_composite(glow_layer, body)
     badge = badge.rotate(9 * math.sin(phase * math.tau), resample=Image.Resampling.BICUBIC,
                          center=(cx, cy))
-    return badge.resize((size, size), Image.Resampling.LANCZOS)
+    return badge.resize((icon_w, icon_h), Image.Resampling.LANCZOS)
 
 
 def snowflake(phase):
@@ -377,7 +534,9 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
     glow(img, (30, 470), 190, (90, 28, 154), 150)
     glow(img, (450, 240), 250, (78, 22, 140), 52)
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((8, 8, W - 9, H - 9), radius=28, outline=(128, 72, 204, 235), width=2)
+    accent = privilege_color(privilege) if privilege else (150, 92, 235)
+    d.rounded_rectangle((8, 8, W - 9, H - 9), radius=28,
+                        outline=accent + (210,), width=2)
     d.rounded_rectangle((14, 14, W - 15, H - 15), radius=24, outline=(72, 38, 120, 160), width=1)
 
     x = 40
@@ -390,12 +549,14 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
         d.arc((x - 10, 28, x + 101, 139), 200, 340, fill=(240, 200, 255, 180), width=2)
         x += 116
     d.text((x, 40), "ОТЧЁТ ОБ АКТИВНОСТИ", font=font(28, "ExtraBold"), fill=(248, 244, 255))
-    d.line((x, 80, x + 194, 80), fill=(150, 92, 235, 190), width=2)
+    d.line((x, 80, x + 194, 80), fill=accent + (190,), width=2)
     d.text((x, 92), name[:28], font=font(21, "Medium"), fill=(196, 168, 236))
 
     d.rounded_rectangle((30, 166, W - 30, H - 28), radius=22,
-                        fill=(27, 13, 50, 255), outline=(92, 48, 152, 230), width=2)
-    d.line((54, 178, W - 54, 178), fill=(150, 95, 230, 90), width=1)
+                        fill=(27, 13, 50, 255), outline=accent + (215,), width=2)
+    d.line((54, 178, W - 54, 178), fill=accent + (95,), width=1)
+    # мягкая цветная полоска-акцент под шапкой
+    d.rounded_rectangle((54, 183, 214, 186), radius=2, fill=accent + (150,))
 
     text_color, light, dark = reputation_colors(rep, maximum)
     if privilege == "premium":
@@ -408,8 +569,11 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
     d.text((W - 56, 220), f"РЕКОРД  {int(record // 3600)} ч {int(record % 3600 // 60):02d} мин",
            font=font(16, "SemiBold"), fill=(218, 202, 240, 255), anchor="ra")
     if privilege:
-        d.text((W - 56, 285), privilege_text(privilege), font=font(21),
-               fill=privilege_color(privilege), anchor="ra")
+        px, py, pw, ph, icon_w, icon_h = privilege_layout(privilege)
+        d.rounded_rectangle((px, py, px + pw, py + ph), radius=18,
+                            fill=(38, 21, 64, 240), outline=accent + (140,), width=2)
+        d.text((px + 14 + icon_w + 10, py + ph // 2), privilege_text(privilege),
+               font=font(21), fill=accent, anchor="lm")
 
     left, top, right, bottom = BAR
     d.rounded_rectangle((left - 2, top - 2, right + 2, bottom + 2), radius=15,

@@ -102,7 +102,9 @@ class Service:
             with self.con:
                 self.con.execute('DELETE FROM v3_privileges WHERE guild=? AND user=?',(guild,user))
                 self._log(guild,user,'privilege_expired',None,row['kind'],'normal')
-                self._queue(guild,user,'privilege_expired',f'⌛ Срок привилегии активности **{privilege_label(row["kind"])}** истёк.')
+                self._queue(guild,user,'privilege_expired',
+                            f'**Срок привилегии истёк**\n> Привилегия: **{privilege_label(row["kind"])}**'
+                            '\n> Начисления вернулись к базовым правилам.')
             return None
         return row
     def privileges(self,guild,now=None):
@@ -124,15 +126,16 @@ class Service:
             self._log(guild,user,'privilege',None,old_kind,kind,reason,actor,channel)
             if kind=='normal':
                 if old_kind!='normal':
-                    text=f'Привилегия активности **{privilege_label(old_kind)}** снята.'
-                    if reason: text+=f'\nПричина: {reason}'
+                    text=f'**Привилегия активности снята**\n> Привилегия: **{privilege_label(old_kind)}**'
+                    if reason: text+=f'\n> Причина: {reason}'
                     self._queue(guild,user,'privilege',text)
             else:
-                text=f'**Администратор сервера Nexoria** — выдал вам привилегию активности **{privilege_label(kind)}**.'
+                text=(f'**Привилегия активности — {privilege_label(kind)}**'
+                      '\n> Выдал: Администратор сервера Nexoria')
                 if expires:
-                    text+=f'\nДействует до <t:{int(expires)}:f> (<t:{int(expires)}:R>).\nПривилегия уже активна.'
+                    text+=f'\n> Срок действия: до <t:{int(expires)}:f> (<t:{int(expires)}:R>)'
                 else:
-                    text+='\nСрок действия: бессрочно.'
+                    text+='\n> Срок действия: бессрочно'
                 self._queue(guild,user,'privilege',text)
     def role(self,guild,user,now=None):
         p=self.privilege(guild,user,now); return p['kind'] if p else 'normal'
@@ -143,15 +146,21 @@ class Service:
             with self.con:
                 self.con.execute('DELETE FROM v3_freeze WHERE guild=? AND user=?',(guild,user))
                 self._log(guild,user,'unfreeze',None,'frozen','active','expired')
-                self._queue(guild,user,'unfreeze','Срок заморозки вашей репутации истёк. Начисления снова активны.')
+                self._queue(guild,user,'unfreeze',
+                            '**Заморозка завершена**\n> Начисления снова активны.')
             return False
         return bool(r)
     def _freeze_notice(self,result,expires):
         if not result:
-            return 'Ваша активность разморожена. Начисление и списание репутации снова работает.'
+            return ('**Заморозка снята**\n'
+                    '> Начисление и списание репутации снова работает.')
         if expires is None:
-            return 'Ваша активность временно заморожена.\nСрок действия: бессрочно.'
-        return f'Ваша активность временно заморожена.\nЗаморозка завершится <t:{int(expires)}:f> ({_msk(expires)}).'
+            return ('**Активность заморожена**\n'
+                    '> Срок действия: бессрочно\n'
+                    '> Репутация не начисляется и не списывается.')
+        return (f'**Активность заморожена**\n'
+                f'> Завершится: <t:{int(expires)}:f> (<t:{int(expires)}:R>)\n'
+                f'> Репутация не начисляется и не списывается.')
     def freeze(self,guild,user,seconds,actor,reason='',channel=None):
         exists=self.frozen(guild,user)
         with self.con:
@@ -180,7 +189,10 @@ class Service:
         self._log(guild,user,kind,new-old,old,new,reason,actor,channel)
         if reason=='inactivity' and old>peak/2>=new and not row['notified']:
             self.con.execute('UPDATE users SET notified=1 WHERE guild=? AND user=?',(guild,user))
-            self._queue(guild,user,'low_reputation',f'Ваша репутация на сервере Nexoria снижается! Текущая репутация: {new} / {maximum}. Проявляйте активность в текстовых и голосовых каналах.')
+            self._queue(guild,user,'low_reputation',
+                        f'**Репутация снижается**\n'
+                        f'> Текущее значение: `{new}` / `{maximum}`\n'
+                        f'> Проявляйте активность в текстовых и голосовых каналах.')
         return new-old,new
     def change(self,guild,user,delta,reason,actor=None,automatic=False,channel=None):
         self.db.user(guild,user)
