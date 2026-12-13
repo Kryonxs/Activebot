@@ -207,18 +207,18 @@ def emoji(mood, phase):
 PRIVILEGE_STYLE = {
     "vip": {"top": (255, 241, 166), "bottom": (216, 139, 14),
             "edge": (255, 250, 214), "glow": (255, 205, 60), "text": (245, 210, 60)},
-    "premium": {"top": (255, 222, 158), "bottom": (226, 92, 14),
-                "edge": (255, 240, 204), "glow": (255, 140, 50), "text": (255, 151, 62)},
+    "premium": {"top": (168, 255, 212), "bottom": (4, 138, 92),
+                "edge": (214, 255, 234), "glow": (36, 220, 150), "text": (78, 232, 170)},
     "support": {"top": (198, 247, 255), "bottom": (40, 142, 214),
                 "edge": (230, 253, 255), "glow": (90, 200, 255), "text": (100, 205, 255)},
 }
 
 
 def privilege_text(kind):
-    multiplier = {"vip": 1.4, "support": 1.6, "premium": 2.0}.get(kind, 1)
-    label = f"{kind.upper()}  ×{multiplier:g}"
-    if kind == "premium":
-        label += "  ·  ∞"
+    label = kind.upper()
+    if kind != "premium":
+        multiplier = {"vip": 1.4, "support": 1.6}.get(kind, 1)
+        label += f"  ×{multiplier:g}"
     return label
 
 
@@ -243,7 +243,7 @@ def privilege_badge(kind, phase=0.0, size=54):
     if kind == "vip":
         points = [(8, 78), (8, 26), (28, 46), (50, 14), (72, 46), (92, 26), (92, 78)]
     elif kind == "premium":
-        points = [(58, 4), (18, 52), (42, 52), (32, 96), (82, 40), (54, 40)]
+        points = [(30, 8), (70, 8), (94, 32), (78, 92), (22, 92), (6, 32)]
     else:
         points = [(50, 4), (92, 18), (86, 58), (50, 96), (14, 58), (8, 18)]
 
@@ -279,10 +279,20 @@ def privilege_badge(kind, phase=0.0, size=54):
                           px + r * scale / 2, py + r * scale / 2),
                          fill=(255, 252, 220, 255), outline=(170, 100, 10, 255))
     elif kind == "premium":
-        bolt = P([(55, 16), (30, 51), (45, 51), (39, 80), (70, 39), (53, 39)])
-        draw.polygon(bolt, fill=(255, 242, 190, 210))
-        draw.line(P([(58, 4), (18, 52), (42, 52), (32, 96), (82, 40), (54, 40), (58, 4)]),
-                  fill=(255, 248, 220, 220), width=max(2, int(n * 0.012)))
+        pulse = 0.5 + 0.5 * math.sin(phase * math.tau)
+        draw.polygon(P([(33, 15), (67, 15), (82, 35), (18, 35)]), fill=(186, 255, 218, 235))
+        draw.polygon(P([(33, 15), (50, 35), (18, 35)]), fill=(145, 252, 196, 220))
+        draw.polygon(P([(67, 15), (82, 35), (50, 35)]), fill=(112, 240, 178, 220))
+        draw.polygon(P([(18, 35), (82, 35), (68, 72), (32, 72)]), fill=(34, 205, 137, 235))
+        draw.polygon(P([(32, 72), (68, 72), (50, 88)]), fill=(6, 150, 99, 245))
+        draw.line(P([(18, 35), (32, 72), (50, 88), (68, 72), (82, 35), (50, 35), (18, 35)]),
+                  fill=(220, 255, 236, 225), width=max(2, int(n * 0.012)))
+        draw.line(P([(33, 15), (50, 35), (67, 15)]), fill=(230, 255, 242, 210),
+                  width=max(1, int(n * 0.007)))
+        # мягкое пульсирующее ядро изумруда вместо блика
+        core_alpha = int(30 + 70 * pulse)
+        draw.polygon(P([(50, 36), (66, 53), (50, 70), (34, 53)]), fill=(225, 255, 240, core_alpha))
+        draw.polygon(P([(50, 42), (59, 53), (50, 64), (41, 53)]), fill=(245, 255, 250, core_alpha // 2))
     else:
         draw.line(P([(50, 10), (50, 88)]), fill=(235, 253, 255, 200), width=max(3, int(n * 0.02)))
         draw.line(P([(16, 44), (50, 52), (84, 44)]), fill=(235, 253, 255, 180), width=max(2, int(n * 0.016)))
@@ -388,7 +398,10 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
     d.line((54, 178, W - 54, 178), fill=(150, 95, 230, 90), width=1)
 
     text_color, light, dark = reputation_colors(rep, maximum)
-    d.text((56, 188), f"{int(rep):,}".replace(",", " "), font=font(58, "ExtraBold"), fill=text_color)
+    if privilege == "premium":
+        d.text((54, 180), "∞", font=font(70, "ExtraBold"), fill=privilege_color("premium"))
+    else:
+        d.text((56, 188), f"{int(rep):,}".replace(",", " "), font=font(58, "ExtraBold"), fill=text_color)
     d.text((58, 262), "РЕПУТАЦИЯ", font=font(16, "SemiBold"), fill=(196, 178, 225, 255))
     d.text((W - 56, 194), f"СООБЩЕНИЙ  {messages:,}".replace(",", " "),
            font=font(16, "SemiBold"), fill=(218, 202, 240, 255), anchor="ra")
@@ -410,7 +423,7 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
         img.paste(bar, (left, top), mask)
     if privilege == "premium":
         d.text((right - 12, (top + bottom) // 2), "∞", font=font(18, "Bold"),
-               fill=(255, 246, 226, 255), anchor="rm")
+               fill=(196, 255, 226, 255), anchor="rm")
 
     last_label = -1000
     for t in sorted(thresholds or [3000, 5000, 7000, 10000, maximum]):

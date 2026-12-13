@@ -14,7 +14,7 @@ class DiscordInterfaceTests(unittest.IsolatedAsyncioTestCase):
  async def test_admin_and_command_tree(self):
   panel=v3_ui.AdminPanel()
   self.assertEqual(len(panel.children),6)
-  self.assertEqual(panel.children[0].label,'⛊ ADMINS')
+  self.assertEqual(panel.children[0].label,'ADMINS')
   self.assertEqual(panel.children[0].style,discord.ButtonStyle.danger)
   self.assertEqual(panel.children[1].label,'ACTIVE COMMANDS')
   self.assertEqual(panel.children[1].style,discord.ButtonStyle.secondary)

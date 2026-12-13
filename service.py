@@ -124,15 +124,15 @@ class Service:
             self._log(guild,user,'privilege',None,old_kind,kind,reason,actor,channel)
             if kind=='normal':
                 if old_kind!='normal':
-                    text=f'💎 Привилегия активности **{privilege_label(old_kind)}** снята.'
-                    if reason: text+=f'\n📝 Причина: {reason}'
+                    text=f'Привилегия активности **{privilege_label(old_kind)}** снята.'
+                    if reason: text+=f'\nПричина: {reason}'
                     self._queue(guild,user,'privilege',text)
             else:
-                text=f'👑 **Администратор сервера Nexoria** — выдал вам привилегию активности **{privilege_label(kind)}**.'
+                text=f'**Администратор сервера Nexoria** — выдал вам привилегию активности **{privilege_label(kind)}**.'
                 if expires:
-                    text+=f'\n⏳ Действует до <t:{int(expires)}:f> (<t:{int(expires)}:R>).\n🎉 Поздравляем! Привилегия уже активна.'
+                    text+=f'\nДействует до <t:{int(expires)}:f> (<t:{int(expires)}:R>).\nПривилегия уже активна.'
                 else:
-                    text+='\n♾️ Срок действия: бессрочно.'
+                    text+='\nСрок действия: бессрочно.'
                 self._queue(guild,user,'privilege',text)
     def role(self,guild,user,now=None):
         p=self.privilege(guild,user,now); return p['kind'] if p else 'normal'
@@ -143,15 +143,15 @@ class Service:
             with self.con:
                 self.con.execute('DELETE FROM v3_freeze WHERE guild=? AND user=?',(guild,user))
                 self._log(guild,user,'unfreeze',None,'frozen','active','expired')
-                self._queue(guild,user,'unfreeze','🔥 Срок заморозки вашей репутации истёк. Начисления снова активны.')
+                self._queue(guild,user,'unfreeze','Срок заморозки вашей репутации истёк. Начисления снова активны.')
             return False
         return bool(r)
     def _freeze_notice(self,result,expires):
         if not result:
-            return '🔥 Ваша активность разморожена. Начисление и списание репутации снова работает.'
+            return 'Ваша активность разморожена. Начисление и списание репутации снова работает.'
         if expires is None:
-            return '❄️ Ваша активность временно заморожена.\n♾️ Срок действия: бессрочно.'
-        return f'❄️ Ваша активность временно заморожена.\n⏳ Заморозка завершится <t:{int(expires)}:f> ({_msk(expires)}).'
+            return 'Ваша активность временно заморожена.\nСрок действия: бессрочно.'
+        return f'Ваша активность временно заморожена.\nЗаморозка завершится <t:{int(expires)}:f> ({_msk(expires)}).'
     def freeze(self,guild,user,seconds,actor,reason='',channel=None):
         exists=self.frozen(guild,user)
         with self.con:

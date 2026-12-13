@@ -26,27 +26,27 @@ WEEKDAYS=('Понедельник','Вторник','Среда','Четверг
 PERMISSION_LABELS={'give':'начисление','delete':'списание','reset':'сброс','freeze':'заморозка',
                    'report':'просмотр чужих отчётов','weekly':'недельная статистика',
                    'privileges':'управление привилегиями','logs':'просмотр журнала'}
-KIND_META={
-    'reputation':('💰','Репутация'),'message':('💬','Сообщение'),'inactivity':('💤','Списание за неактивность'),
-    'voice':('🎙️','Голосовая активность'),'freeze':('❄️','Заморозка'),
-    'unfreeze':('🔥','Разморозка'),'privilege':('💎','Привилегия'),
-    'privilege_expired':('⌛','Истечение привилегии'),'reward':('🎁','Награда'),
-    'reward_granted':('🎁','Награда выдана'),'reward_removed':('📤','Награда снята'),
-    'reward_deleted':('🗑️','Награда удалена'),'grant':('🛡️','Полномочия'),
-    'settings':('⚙️','Настройки'),'limit':('🚦','Ограничение антифарма'),'daily_limit':('🚦','Лимит антифарма'),
-    'notification':('📨','Уведомление'),'reset':('🔄','Сброс'),'admin':('👤','Администратор'),
+KIND_LABELS={
+    'reputation':'Репутация','message':'Сообщение','inactivity':'Списание за неактивность',
+    'voice':'Голосовая активность','freeze':'Заморозка',
+    'unfreeze':'Разморозка','privilege':'Привилегия',
+    'privilege_expired':'Истечение привилегии','reward':'Награда',
+    'reward_granted':'Награда выдана','reward_removed':'Награда снята',
+    'reward_deleted':'Награда удалена','grant':'Полномочия',
+    'settings':'Настройки','limit':'Ограничение антифарма','daily_limit':'Лимит антифарма',
+    'notification':'Уведомление','reset':'Сброс','admin':'Администратор',
 }
 CATEGORIES=[
-    ('all','🌐 Все события',None),
-    ('reputation','💰 Репутация',('reputation','inactivity')),
-    ('text','💬 Текст',('message',)),
-    ('voice','🎙️ Голос',('voice',)),
-    ('freeze','❄️ Заморозка',('freeze','unfreeze')),
-    ('privilege','💎 Привилегии',('privilege','privilege_expired')),
-    ('reward','🎁 Награды',('reward','reward_granted','reward_removed','reward_deleted')),
-    ('antifarm','🚦 Антифарм',('limit','daily_limit')),
-    ('admin','🛡️ Администраторы',('grant','settings','admin')),
-    ('notification','📨 Уведомления',('notification',)),
+    ('all','Все события',None),
+    ('reputation','Репутация',('reputation','inactivity')),
+    ('text','Текст',('message',)),
+    ('voice','Голос',('voice',)),
+    ('freeze','Заморозка',('freeze','unfreeze')),
+    ('privilege','Привилегии',('privilege','privilege_expired')),
+    ('reward','Награды',('reward','reward_granted','reward_removed','reward_deleted')),
+    ('antifarm','Антифарм',('limit','daily_limit')),
+    ('admin','Администраторы',('grant','settings','admin')),
+    ('notification','Уведомления',('notification',)),
 ]
 CATEGORY_KINDS=dict((key,kinds) for key,_,kinds in CATEGORIES)
 CATEGORY_LABELS=dict((key,label) for key,label,_ in CATEGORIES)
@@ -175,7 +175,7 @@ class LogsView(discord.ui.View):
         if not all_rows: sql+=' LIMIT 10 OFFSET ?'; params.append(self.page*10)
         return i.client.db.con.execute(sql,params).fetchall()
     def format_row(self,r,guild=None):
-        _,label=KIND_META.get(r['kind'],('•',r['kind']))
+        label=KIND_LABELS.get(r['kind'],r['kind'])
         who=f"{user_label(guild,r['user'])} · ID {r['user']}" if r['user'] else 'система'
         old,new=r['old_value'],r['new_value']
         if r['kind']=='grant':
@@ -198,17 +198,17 @@ class LogsView(discord.ui.View):
         title=f"Журнал активности · {CATEGORY_LABELS.get(self.category,'Все события')} · страница {self.page+1}"
         return embed(title,('\n'.join(lines) or 'Записей нет.')[:3900],
                      CATEGORY_COLORS.get(self.category,PURPLE))
-    @discord.ui.button(emoji='◀️',style=discord.ButtonStyle.secondary,row=1)
+    @discord.ui.button(label='Раньше',style=discord.ButtonStyle.secondary,row=1)
     async def previous(self,i,button):
         self.page=max(0,self.page-1); await i.response.edit_message(embed=self.show(i),view=self)
-    @discord.ui.button(emoji='▶️',style=discord.ButtonStyle.secondary,row=1)
+    @discord.ui.button(label='Дальше',style=discord.ButtonStyle.secondary,row=1)
     async def next(self,i,button):
         self.page+=1
         if not self.data(i): self.page-=1
         await i.response.edit_message(embed=self.show(i),view=self)
-    @discord.ui.button(emoji='🔄',style=discord.ButtonStyle.secondary,row=1)
+    @discord.ui.button(label='Обновить',style=discord.ButtonStyle.secondary,row=1)
     async def refresh(self,i,button): await i.response.edit_message(embed=self.show(i),view=self)
-    @discord.ui.button(emoji='🔍',style=discord.ButtonStyle.primary,row=1)
+    @discord.ui.button(label='Фильтр',style=discord.ButtonStyle.primary,row=1)
     async def filter(self,i,button):
         async def save(interaction,user,actor,channel,period):
             self.user_filter=int(user) if user else None; self.actor_filter=int(actor) if actor else None; self.channel_filter=int(channel) if channel else None
@@ -218,7 +218,7 @@ class LogsView(discord.ui.View):
             await interaction.response.edit_message(embed=self.show(interaction),view=self)
             return None
         await i.response.send_modal(InputModal('Фильтры журнала',[('ID пользователя','Пусто — все',False),('ID администратора','Пусто — все',False),('ID канала','Пусто — все',False),('Период','24h, 7d, 30d или all',False)],save,permission='logs'))
-    @discord.ui.button(emoji='📥',style=discord.ButtonStyle.primary,row=1)
+    @discord.ui.button(label='CSV',style=discord.ButtonStyle.primary,row=1)
     async def export(self,i,button):
         rows=self.data(i,True); output=io.StringIO(newline=''); writer=csv.writer(output)
         if rows:
@@ -227,7 +227,7 @@ class LogsView(discord.ui.View):
                 writer.writerow([("'"+v if isinstance(v,str) and (v.startswith(('\t','\r','\n')) or v.lstrip().startswith(('=','+','-','@'))) else v) for v in row])
         result=io.BytesIO(output.getvalue().encode('utf-8-sig'))
         await i.response.send_message(file=discord.File(result,'activity-log.csv'),ephemeral=True)
-    @discord.ui.button(emoji='📊',style=discord.ButtonStyle.primary,row=2)
+    @discord.ui.button(label='Статистика',style=discord.ButtonStyle.primary,row=2)
     async def stats(self,i,button):
         con=i.client.db.con; gid=i.guild_id
         registered=con.execute('SELECT COUNT(*),COALESCE(AVG(rep),0) FROM users WHERE guild=?',(gid,)).fetchone()
@@ -243,11 +243,11 @@ class LogsView(discord.ui.View):
               f"Заморожено {frozen} · ограничений антифарма {limits} · привилегии "+(', '.join(f'{privilege_label(r[0])}: {r[1]}' for r in roles) or 'нет')+
               f"\nНачислено {delta[0]} · списано {-delta[1]}\nОбновлено <t:{int(time.time())}:f>.")
         await i.response.send_message(embed=embed('Общая статистика',text),ephemeral=True)
-    @discord.ui.button(label='Замороженные',emoji='🧊',style=discord.ButtonStyle.primary,row=2)
+    @discord.ui.button(label='Замороженные',style=discord.ButtonStyle.primary,row=2)
     async def frozen_list(self,i,button):
         view=FrozenView(i.user.id,i.guild,i.client)
         await i.response.edit_message(embed=view.embed(),view=view)
-    @discord.ui.button(emoji='↩️',style=discord.ButtonStyle.secondary,row=2)
+    @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary,row=2)
     async def back(self,i,button):
         if not admin(i): return await i.response.edit_message(embed=embed('Журнал закрыт','Вернитесь в панель через /actadmin.'),view=None)
         await i.response.edit_message(embed=panel_embed(i.user),view=AdminPanel())
@@ -258,13 +258,13 @@ class ConfirmUnfreeze(discord.ui.View):
     async def interaction_check(self,i):
         if i.user.id==self.owner and allowed(i,'freeze'): return True
         await i.response.send_message('Недостаточно прав.',ephemeral=True); return False
-    @discord.ui.button(label='Подтвердить',emoji='✅',style=discord.ButtonStyle.danger)
+    @discord.ui.button(label='Подтвердить',style=discord.ButtonStyle.danger)
     async def confirm(self,i,button):
         i.client.capture(i.guild)
         result=i.client.service.unfreeze(i.guild_id,self.target,i.user.id,'panel',getattr(i,'channel_id',None))
         i.client.capture(i.guild)
         await i.response.edit_message(content=(f'{user_label(i.guild,self.target)} разморожен.' if result else 'Заморозка уже не активна.'),view=None)
-    @discord.ui.button(label='Отмена',emoji='❌',style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label='Отмена',style=discord.ButtonStyle.secondary)
     async def cancel(self,i,button): await i.response.edit_message(content='Отменено.',view=None)
 
 class FrozenView(discord.ui.View):
@@ -297,14 +297,14 @@ class FrozenView(discord.ui.View):
             grantor=f"<@{r['grantor']}>" if r['grantor'] else '—'
             lines.append(f"{who} · ID `{r['user']}` · репутация {rep[0] if rep else '—'} · {left} · выдал {grantor}")
         return embed('Замороженные аккаунты','\n'.join(lines)[:3900])
-    @discord.ui.button(label='Снять заморозку',emoji='🔥',style=discord.ButtonStyle.danger,row=1)
+    @discord.ui.button(label='Снять заморозку',style=discord.ButtonStyle.danger,row=1)
     async def unfreeze(self,i,button):
         if not allowed(i,'freeze'): return await i.response.send_message('Нужно полномочие «заморозка».',ephemeral=True)
         values=getattr(self.select,'values',[])
         if not values or values[0]=='0': return await i.response.send_message('Сначала выберите участника.',ephemeral=True)
         target=int(values[0])
         await i.response.send_message(f'Подтвердите разморозку {user_label(i.guild,target)}.',view=ConfirmUnfreeze(self.owner,target),ephemeral=True)
-    @discord.ui.button(emoji='↩️',style=discord.ButtonStyle.secondary,row=1)
+    @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary,row=1)
     async def back(self,i,button):
         view=LogsView(self.owner); await i.response.edit_message(embed=view.show(i),view=view)
 
@@ -313,7 +313,7 @@ class AdminsView(discord.ui.View):
     async def interaction_check(self,i):
         if i.user.id==self.owner and admin(i): return True
         await i.response.send_message('Только для администратора сервера.',ephemeral=True); return False
-    @discord.ui.button(label='Добавить',emoji='➕',style=discord.ButtonStyle.success,row=0)
+    @discord.ui.button(label='Добавить',style=discord.ButtonStyle.success,row=0)
     async def add(self,i,button):
         async def save(i,user,perms):
             uid=int(user); member=i.guild.get_member(uid)
@@ -323,7 +323,7 @@ class AdminsView(discord.ui.View):
             for permission in sorted(selected): i.client.service.grant(i.guild_id,uid,permission,i.user.id,True,getattr(i,'channel_id',None))
             return f"{member.mention} — выданы полномочия: {', '.join(PERMISSION_LABELS[p] for p in sorted(selected))}."
         await i.response.send_modal(InputModal('Выдать полномочия',[('Discord ID','ID участника',True),('Полномочия через запятую','give, delete, reset, freeze, report, weekly, privileges, logs',True)],save,owner=True))
-    @discord.ui.button(label='Снять',emoji='➖',style=discord.ButtonStyle.danger,row=0)
+    @discord.ui.button(label='Снять',style=discord.ButtonStyle.danger,row=0)
     async def remove(self,i,button):
         async def save(i,user,perms):
             uid=int(user); member=i.guild.get_member(uid)
@@ -335,7 +335,7 @@ class AdminsView(discord.ui.View):
             for permission in sorted(selected): i.client.service.grant(i.guild_id,uid,permission,i.user.id,False,getattr(i,'channel_id',None))
             return f"У {member.mention} сняты полномочия: {', '.join(PERMISSION_LABELS[p] for p in sorted(selected))}."
         await i.response.send_modal(InputModal('Снять полномочия',[('Discord ID','ID участника',True),('Полномочия через запятую','Пусто — снять все',False)],save,owner=True))
-    @discord.ui.button(label='Список',emoji='📋',style=discord.ButtonStyle.primary,row=0)
+    @discord.ui.button(label='Список',style=discord.ButtonStyle.primary,row=0)
     async def listing(self,i,button):
         rows=i.client.db.con.execute('SELECT * FROM v3_grants WHERE guild=? ORDER BY user,permission',(i.guild_id,)).fetchall()
         if not rows: return await i.response.edit_message(embed=embed('Администраторы','Делегированных полномочий нет.'),view=self)
@@ -350,7 +350,7 @@ class AdminsView(discord.ui.View):
             created=f"<t:{int(first['created'])}:d>" if first['created'] else '—'
             lines.append(f"{who} · ID `{uid}`\n   {perms}\n   выдан {created} · {grantor}")
         await i.response.edit_message(embed=embed('Администраторы','\n'.join(lines)[:3900]),view=self)
-    @discord.ui.button(emoji='↩️',style=discord.ButtonStyle.secondary,row=0)
+    @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary,row=0)
     async def back(self,i,button): await i.response.edit_message(embed=panel_embed(i.user),view=AdminPanel())
 
 class GrantsView(AdminsView):
@@ -362,7 +362,7 @@ class ConfirmReset(discord.ui.View):
     async def interaction_check(self,i):
         if i.user.id==self.owner and admin(i): return True
         await i.response.send_message('Только для администратора сервера.',ephemeral=True); return False
-    @discord.ui.button(label='Сбросить',emoji='♻️',style=discord.ButtonStyle.danger)
+    @discord.ui.button(label='Сбросить',style=discord.ButtonStyle.danger)
     async def confirm(self,i,button):
         con=i.client.db.con
         rows=con.execute("SELECT key FROM v3_config WHERE guild=? AND (key LIKE 'privilege_role_%' OR key LIKE 'voice_rate_%' OR key LIKE 'voice_cap_%' OR key LIKE 'solo_cap_%' OR key LIKE 'afk_cap_%' OR key LIKE 'message_rate_%')",(i.guild_id,)).fetchall()
@@ -371,7 +371,7 @@ class ConfirmReset(discord.ui.View):
                 con.execute('DELETE FROM v3_config WHERE guild=? AND key=?',(i.guild_id,row['key']))
                 i.client.service._log(i.guild_id,None,'settings',None,row['key'],'','reset',i.user.id,getattr(i,'channel_id',None))
         await i.response.edit_message(content=f'Сброшено настроек: {len(rows)}. Значения снова стандартные.',view=None)
-    @discord.ui.button(label='Отмена',emoji='❌',style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label='Отмена',style=discord.ButtonStyle.secondary)
     async def cancel(self,i,button): await i.response.edit_message(content='Отменено.',view=None)
 
 class PrivilegesView(discord.ui.View):
@@ -379,7 +379,7 @@ class PrivilegesView(discord.ui.View):
     async def interaction_check(self,i):
         if i.user.id==self.owner and allowed(i,'privileges'): return True
         await i.response.send_message('Недостаточно прав.',ephemeral=True); return False
-    @discord.ui.button(label='Выдать',emoji='💎',style=discord.ButtonStyle.primary,row=0)
+    @discord.ui.button(label='Выдать',style=discord.ButtonStyle.primary,row=0)
     async def grant(self,i,button):
         async def save(i,user,kind,duration):
             member=i.guild.get_member(int(user))
@@ -392,7 +392,7 @@ class PrivilegesView(discord.ui.View):
             i.client.capture(i.guild)
             return f'{member.mention} — выдана привилегия активности {privilege_label(kind)}.'
         await i.response.send_modal(InputModal('Выдать привилегию',[('Discord ID','ID участника',True),('Привилегия','vip, support или premium',True),('Срок','например 30d; пусто — бессрочно',False)],save,owner=True,defer=True))
-    @discord.ui.button(label='Снять',emoji='🧹',style=discord.ButtonStyle.danger,row=0)
+    @discord.ui.button(label='Снять',style=discord.ButtonStyle.danger,row=0)
     async def revoke(self,i,button):
         async def save(i,user,reason):
             member=i.guild.get_member(int(user))
@@ -404,7 +404,7 @@ class PrivilegesView(discord.ui.View):
             i.client.capture(i.guild)
             return f'У {member.mention} привилегия активности {privilege_label(current)} снята.'
         await i.response.send_modal(InputModal('Снять привилегию',[('Discord ID','ID участника',True),('Причина','Пусто — без причины',False)],save,owner=True,defer=True))
-    @discord.ui.button(label='Список',emoji='📋',style=discord.ButtonStyle.secondary,row=0)
+    @discord.ui.button(label='Список',style=discord.ButtonStyle.secondary,row=0)
     async def listing(self,i,button):
         rows=i.client.service.privileges(i.guild_id)
         if not rows: return await i.response.edit_message(embed=embed('Обладатели привилегий','Активных привилегий нет.'),view=self)
@@ -414,14 +414,14 @@ class PrivilegesView(discord.ui.View):
             grantor=f"<@{r['grantor']}>" if r['grantor'] else '—'
             lines.append(f"{user_label(i.guild,r['user'])} · {privilege_label(r['kind'])} · {expires} · выдал {grantor}")
         await i.response.edit_message(embed=embed('Обладатели привилегий','\n'.join(lines)[:3900]),view=self)
-    @discord.ui.button(label='Коэффициенты',emoji='📊',style=discord.ButtonStyle.secondary,row=0)
+    @discord.ui.button(label='Коэффициенты',style=discord.ButtonStyle.secondary,row=0)
     async def rates(self,i,button):
         lines=[f"{privilege_label(kind)}\n{coefficients_text(i.client.service,i.guild_id,kind)}" for kind in ('normal','vip','support','premium')]
         await i.response.edit_message(embed=embed('Коэффициенты активности','\n\n'.join(lines)[:3900]),view=self)
-    @discord.ui.button(label='Сброс настроек',emoji='♻️',style=discord.ButtonStyle.danger,row=1)
+    @discord.ui.button(label='Сброс настроек',style=discord.ButtonStyle.danger,row=1)
     async def reset(self,i,button):
         await i.response.edit_message(embed=embed('Сброс настроек','Вернуть стандартные роли и коэффициенты привилегий?'),view=ConfirmReset(i.user.id))
-    @discord.ui.button(emoji='↩️',style=discord.ButtonStyle.secondary,row=0)
+    @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary,row=0)
     async def back(self,i,button): await i.response.edit_message(embed=panel_embed(i.user),view=AdminPanel())
 
 class RewardsView(discord.ui.View):
@@ -429,7 +429,7 @@ class RewardsView(discord.ui.View):
     async def interaction_check(self,i):
         if i.user.id==self.owner and admin(i): return True
         await i.response.send_message('Только для администратора сервера.',ephemeral=True); return False
-    @discord.ui.button(label='Добавить / изменить',emoji='🎁',style=discord.ButtonStyle.primary,row=0)
+    @discord.ui.button(label='Добавить / изменить',style=discord.ButtonStyle.primary,row=0)
     async def change(self,i,button):
         async def save(i,role,threshold,name,duration,remove):
             r=i.guild.get_role(int(role)); value=int(threshold)
@@ -443,12 +443,12 @@ class RewardsView(discord.ui.View):
                 i.client.service._log(i.guild_id,None,'reward',None,old['threshold'] if old else None,value,f'{name} · роль {r.id}',i.user.id,getattr(i,'channel_id',None))
             return f'Награда {r.name} сохранена.'
         await i.response.send_modal(InputModal('Награда за репутацию',[('ID роли','ID роли Discord',True),('Порог','11000',True),('Название','Название награды',True),('Срок','30d или пусто — постоянно',False),('Снимать ниже порога','да или нет',True)],save,owner=True))
-    @discord.ui.button(label='Список',emoji='📋',style=discord.ButtonStyle.secondary,row=0)
+    @discord.ui.button(label='Список',style=discord.ButtonStyle.secondary,row=0)
     async def listing(self,i,button):
         rows=i.client.db.con.execute('SELECT * FROM v3_reward WHERE guild=? ORDER BY threshold',(i.guild_id,)).fetchall()
         text='\n'.join(f"{r['name'] or 'Награда'} · <@&{r['role']}> · от {r['threshold']} · срок {r['duration'] or '∞'} сек." for r in rows)
         await i.response.edit_message(embed=embed('Награды',text[:3900] or 'Награды не настроены.'),view=self)
-    @discord.ui.button(label='Удалить',emoji='🗑️',style=discord.ButtonStyle.danger,row=0)
+    @discord.ui.button(label='Удалить',style=discord.ButtonStyle.danger,row=0)
     async def delete(self,i,button):
         async def save(i,role_id):
             role_id=int(role_id)
@@ -460,7 +460,7 @@ class RewardsView(discord.ui.View):
                 i.client.service._log(i.guild_id,None,'reward_deleted',None,old['threshold'],None,f"роль {role_id} · {old['name'] or 'без названия'}",i.user.id,getattr(i,'channel_id',None))
             return 'Настройка награды удалена. Роли пользователей сохранены.'
         await i.response.send_modal(InputModal('Удалить награду',[('ID роли','ID роли Discord',True)],save,owner=True))
-    @discord.ui.button(emoji='↩️',style=discord.ButtonStyle.secondary,row=0)
+    @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary,row=0)
     async def back(self,i,button): await i.response.edit_message(embed=panel_embed(i.user),view=AdminPanel())
 
 class SettingsView(discord.ui.View):
@@ -468,7 +468,7 @@ class SettingsView(discord.ui.View):
     async def interaction_check(self,i):
         if i.user.id==self.owner and admin(i): return True
         await i.response.send_message('Только для администратора сервера.',ephemeral=True); return False
-    @discord.ui.button(label='Общие',emoji='⚙️',style=discord.ButtonStyle.primary)
+    @discord.ui.button(label='Общие',style=discord.ButtonStyle.primary)
     async def general(self,i,button):
         async def save(i,timezone_name,maximum,start):
             from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
@@ -479,7 +479,7 @@ class SettingsView(discord.ui.View):
             for key,value in [('timezone',timezone_name),('max_rep',maximum),('start_rep',start)]: i.client.service.set_config(i.guild_id,key,value,i.user.id,getattr(i,'channel_id',None))
             return 'Общие настройки сохранены.'
         await i.response.send_modal(InputModal('Общие настройки',[('Часовой пояс','Europe/Moscow',True),('Максимум','15000',True),('Начальные очки','10000',True)],save,owner=True))
-    @discord.ui.button(label='Голос и лимиты',emoji='🎙️',style=discord.ButtonStyle.primary)
+    @discord.ui.button(label='Голос и лимиты',style=discord.ButtonStyle.primary)
     async def voice(self,i,button):
         async def save(i,role,rate,total,solo,afk):
             role=role.lower()
@@ -490,7 +490,7 @@ class SettingsView(discord.ui.View):
             for prefix,value in zip(('voice_rate','voice_cap','solo_cap','afk_cap'),values): i.client.service.set_config(i.guild_id,f'{prefix}_{role}',value,i.user.id,getattr(i,'channel_id',None))
             return 'Ставка и лимиты роли обновлены. Коэффициенты 100% / 20% / 5% сохраняются.'
         await i.response.send_modal(InputModal('Голос: ставка и лимиты',[('Роль','normal / vip / support / premium',True),('Очков за минуту группы','2',True),('Общий лимит очков','480',True),('Лимит одиночки','96',True),('Лимит системного AFK','24',True)],save,owner=True))
-    @discord.ui.button(label='Сообщения',emoji='💬',style=discord.ButtonStyle.primary)
+    @discord.ui.button(label='Сообщения',style=discord.ButtonStyle.primary)
     async def messages(self,i,button):
         async def save(i,role,rate,cooldown,cap):
             role=role.lower()
@@ -500,7 +500,7 @@ class SettingsView(discord.ui.View):
             for key,value in [(f'message_rate_{role}',rate),('message_cooldown',cooldown),('message_daily_cap',cap)]: i.client.service.set_config(i.guild_id,key,value,i.user.id,getattr(i,'channel_id',None))
             return 'Настройки сообщений сохранены.'
         await i.response.send_modal(InputModal('Текстовая активность',[('Роль','normal / vip / support / premium',True),('Очков за сообщение','5',True),('Интервал в секундах','60',True),('Суточный лимит сообщений','60',True)],save,owner=True))
-    @discord.ui.button(label='Исключения',emoji='🚫',style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label='Исключения',style=discord.ButtonStyle.secondary)
     async def exclusions(self,i,button):
         async def save(i,channels,roles):
             def parse(value):
@@ -513,7 +513,7 @@ class SettingsView(discord.ui.View):
             i.client.capture(i.guild)
             return 'Исключения обновлены.'
         await i.response.send_modal(InputModal('Исключения',[('ID каналов через запятую','Пусто — нет исключений',False),('ID ролей через запятую','Пусто — нет исключений',False)],save,owner=True))
-    @discord.ui.button(label='AFK-канал',emoji='🌙',style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label='AFK-канал',style=discord.ButtonStyle.secondary)
     async def afk_channel(self,i,button):
         async def save(i,channels):
             def parse(value):
@@ -526,7 +526,7 @@ class SettingsView(discord.ui.View):
             i.client.capture(i.guild)
             return 'AFK-каналы без начисления сохранены.' if value else 'AFK-каналы без начисления отключены.'
         await i.response.send_modal(InputModal('AFK-канал без начисления',[('ID каналов через запятую','Пусто — начислять как обычно',False)],save,owner=True))
-    @discord.ui.button(label='Роли привилегий',emoji='💎',style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label='Роли привилегий',style=discord.ButtonStyle.secondary)
     async def privilege_roles(self,i,button):
         async def save(i,kind,role_id):
             kind=kind.lower()
@@ -536,7 +536,7 @@ class SettingsView(discord.ui.View):
             i.client.service.set_config(i.guild_id,f'privilege_role_{kind}',role.id if role else 0,i.user.id,getattr(i,'channel_id',None))
             return 'Привязка роли сохранена.'
         await i.response.send_modal(InputModal('Роли привилегий',[('Привилегия','vip / support / premium',True),('ID роли','Пусто — отключить привязку',False)],save,owner=True))
-    @discord.ui.button(emoji='↩️',style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary)
     async def back(self,i,button): await i.response.edit_message(embed=panel_embed(i.user),view=AdminPanel())
 
 def panel_embed(user):
@@ -548,7 +548,7 @@ class AdminPanel(discord.ui.View):
     async def interaction_check(self,i):
         if admin(i): return True
         await i.response.send_message('Только для администратора сервера.',ephemeral=True); return False
-    @discord.ui.button(label='⛊ ADMINS',style=discord.ButtonStyle.danger,row=0)
+    @discord.ui.button(label='ADMINS',style=discord.ButtonStyle.danger,row=0)
     async def grants(self,i,button):
         await i.response.edit_message(embed=embed('Управление администраторами','Делегирование полномочий, список и даты выдачи.'),view=AdminsView(i.user.id))
     @discord.ui.button(label='ACTIVE COMMANDS',style=discord.ButtonStyle.secondary,row=0)
@@ -564,17 +564,17 @@ class AdminPanel(discord.ui.View):
         await i.response.send_modal(InputModal('ACTIVE COMMANDS',
             [('Команда отчёта','Какую команду поставить для отчёта об активности обычных игроков?',True)],
             save,owner=True,defer=True))
-    @discord.ui.button(label='Журнал активности',emoji='📗',style=discord.ButtonStyle.secondary,row=0)
+    @discord.ui.button(label='Журнал активности',style=discord.ButtonStyle.secondary,row=0)
     async def logs(self,i,button):
         view=LogsView(i.user.id)
         await i.response.edit_message(embed=view.show(i),view=view)
-    @discord.ui.button(label='Привилегии',emoji='💎',style=discord.ButtonStyle.primary,row=1)
+    @discord.ui.button(label='Привилегии',style=discord.ButtonStyle.primary,row=1)
     async def privilege(self,i,button):
         await i.response.edit_message(embed=embed('Управление привилегиями','Выдача, снятие, список обладателей и коэффициенты.'),view=PrivilegesView(i.user.id))
-    @discord.ui.button(label='Награды',emoji='🎁',style=discord.ButtonStyle.primary,row=1)
+    @discord.ui.button(label='Награды',style=discord.ButtonStyle.primary,row=1)
     async def rewards(self,i,button):
         await i.response.edit_message(embed=embed('Управление наградами','Награды за репутацию, пороги и сроки.'),view=RewardsView(i.user.id))
-    @discord.ui.button(label='Настройки',emoji='⚙️',style=discord.ButtonStyle.secondary,row=1)
+    @discord.ui.button(label='Настройки',style=discord.ButtonStyle.secondary,row=1)
     async def settings(self,i,button):
         await i.response.edit_message(embed=embed('Настройки активности','Параметры репутации, голоса и антифарма.'),view=SettingsView(i.user.id))
 
@@ -700,8 +700,8 @@ class Act(app_commands.Group):
         lines=[f'Activity Nexoria · команды\nЛичный отчёт — `/{name}`']
         for title,items in groups:
             visible=[text for permission,text in items if allowed(i,permission)]
-            if visible: lines.append(f'\n✦ {title}\n'+'\n'.join(visible))
-        if admin(i): lines.append('\n✦ Панель управления — `/actadmin`')
+            if visible: lines.append(f'\n• {title}\n'+'\n'.join(visible))
+        if admin(i): lines.append('\n• Панель управления — `/actadmin`')
         await answer(i,'\n'.join(lines))
 
 async def send_report(i,member):
