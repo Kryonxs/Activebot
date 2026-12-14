@@ -4,9 +4,11 @@
 |---|---|
 | Проект | ActiveBot V3 / Nexoria |
 | Версия документа | 1.0 |
-| Статус | К реализации |
+| Статус | Реализовано |
 | Область | Discord-бот, SQLite, система репутации |
 | Связанные файлы | `v3_ui.py`, `service.py`, `db.py`, `voice.py`, `bot.py` |
+
+> Реализация: `Service.period_bounds`, `top_text`, `top_voice` и `finalize_top` в `service.py`; команда `/act top` в `v3_ui.py`; закрытие периодов — в фоновом обслуживании `bot.py`. Награды и завершённые периоды хранятся в `v3_top_awards` и `v3_top_periods`.
 
 ---
 
@@ -426,8 +428,8 @@ activity_top:monthly:text:second
 | Привилегия | Знак | Особенности |
 |---|---|---|
 | VIP | 3D-корона из `assets/vip_crown.bbmodel` | медленный поворот, белые камни, золотой обод |
-| Premium | анимированный изумруд из `assets/emerald.png` | пульсирующее свечение, лёгкое покачивание |
-| Support | объёмный щит | голубая палитра |
+| Premium | анимированный смайлик «деньги» из `assets/money_face.png` | зелёное свечение, лёгкое покачивание |
+| Support | 3D-щит из `assets/shield.bbmodel` (кадры `assets/shield_frames.png`) | объёмный поворот, фиолетово-золотая палитра |
 
 ### 13.3. Premium
 

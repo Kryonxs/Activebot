@@ -10,7 +10,7 @@ from service import Service
 from voice import VoiceEngine, State
 from legacy_voice import ExistingDBLedger
 from backup import backup_database
-from v3_ui import V3Cog, send_report
+from v3_ui import V3Cog, send_report, command_channel_check, CommandChannelRestricted
 
 BASE=Path(__file__).resolve().parent
 load_dotenv(BASE/'.env')
@@ -29,12 +29,13 @@ class ActiveBot(commands.Bot):
         self.backup_dir=backup_dir
         if database.exists(): backup_database(database,backup_dir)
         self.db=DB(str(database)); self.service=Service(self.db)
-        self.voice_engine=VoiceEngine(ExistingDBLedger(self.db,service=self.service)); self.last_observation=None; self.voice_observations={}
+        self.voice_engine=VoiceEngine(ExistingDBLedger(self.db,service=self.service)); self.last_observation=None; self.voice_observations={}; self.last_top_check=0
         # Session continuity through an unknown outage cannot be inferred.
         with self.db.con: self.db.con.execute("UPDATE v3_voice_sessions SET record_seconds=MAX(record_seconds,current_seconds),current_seconds=0,connected=0 WHERE connected=1")
     async def setup_hook(self):
         await self.add_cog(V3Cog(self))
         self.tree.on_error=self.on_app_command_error
+        self.tree.interaction_check=command_channel_check
         try:
             synced=await self.tree.sync()
             log.info('Глобальные команды синхронизированы: %s', ', '.join(c.name for c in synced) or 'нет')
@@ -77,7 +78,9 @@ class ActiveBot(commands.Bot):
                   interaction.user.id,interaction.guild_id,error,
                   exc_info=(type(error),error,error.__traceback__))
         text='Не удалось выполнить команду. Попробуйте ещё раз.'
-        if isinstance(error,app_commands.CommandOnCooldown):
+        if isinstance(error,CommandChannelRestricted):
+            text=str(error)
+        elif isinstance(error,app_commands.CommandOnCooldown):
             text=f'Подождите {error.retry_after:.1f} с. и повторите команду.'
         try:
             if interaction.response.is_done():
@@ -147,6 +150,7 @@ class ActiveBot(commands.Bot):
     async def maintenance(self):
         if not self.is_ready(): self.last_observation=None; return
         now=time.monotonic(); delta=0 if self.last_observation is None else max(0,min(60,now-self.last_observation)); self.last_observation=now
+        check_top=time.time()-self.last_top_check>=300
         with self.db.con: self.db.con.execute('UPDATE v3_message SET content_hash=NULL WHERE content_hash IS NOT NULL AND at<?',(time.time()-86400,))
         for guild in self.guilds:
             states=self.capture(guild)
@@ -159,7 +163,14 @@ class ActiveBot(commands.Bot):
                 self.service.observe_inactivity(guild.id,member.id,delta,active)
             await self.sync_reward_roles(guild)
             await self.sync_privilege_roles(guild)
+            if check_top:
+                try:
+                    members={member.id for member in guild.members if not member.bot}
+                    self.service.finalize_top(guild.id,members or None)
+                except Exception:
+                    log.exception('Не удалось завершить периоды рейтинга в %s',guild.id)
             await self.deliver_notifications(guild)
+        if check_top: self.last_top_check=time.time()
     @maintenance.before_loop
     async def ready_for_maintenance(self): await self.wait_until_ready()
     @tasks.loop(hours=24)

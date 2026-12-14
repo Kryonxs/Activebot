@@ -19,7 +19,7 @@ class DiscordInterfaceTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(panel.children[1].label,'ACTIVE COMMANDS')
   self.assertEqual(panel.children[1].style,discord.ButtonStyle.secondary)
   commands={c.name for c in self.bot.tree.get_command('act').commands}
-  self.assertTrue({'give','delete','freeze','reset','vip','premium','support','previnfo','info','list'}<=commands)
+  self.assertTrue({'give','delete','freeze','reset','vip','premium','support','previnfo','info','list','top'}<=commands)
  async def test_report_rename_and_failed_sync_rollback(self):
   guild=discord.Object(id=54321)
   async def good(*,guild=None): return []
@@ -71,6 +71,47 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
   group=v3_ui.Act();await group.delete.callback(group,self.interaction,self.target,100)
   self.assertEqual(self.bot.db.con.execute('SELECT COUNT(*) FROM users').fetchone()[0],0)
   self.response.send_message.assert_awaited_once()
+ async def test_top_command_reports_empty_period(self):
+  from types import SimpleNamespace as Obj
+  from unittest.mock import AsyncMock
+  state={'done':False}
+  async def deferred(**kwargs): state['done']=True
+  response=Obj(defer=AsyncMock(side_effect=deferred),send_message=AsyncMock(),is_done=lambda:state['done'])
+  guild=Obj(id=123,members=[])
+  interaction=Obj(guild=guild,guild_id=123,user=Obj(id=77),client=self.bot,response=response,
+                  followup=Obj(send=AsyncMock()),channel_id=55)
+  group=v3_ui.Act();await group.top.callback(group,interaction,'week','all',10)
+  response.defer.assert_awaited_once()
+  text=interaction.followup.send.await_args.args[0]
+  self.assertIn('Рейтинг активности',text);self.assertIn('Зачтённых сообщений',text)
+  self.assertIn('Награды',text);self.assertIn('До завершения периода',text)
+  self.assertTrue(interaction.followup.send.await_args.kwargs['ephemeral'])
+  response.send_message.assert_not_awaited()
+ async def test_command_channel_restriction(self):
+  from types import SimpleNamespace as Obj
+  self.bot.service.set_config(123,'command_channel','55',77)
+  interaction=Obj(guild=Obj(id=123),guild_id=123,channel_id=66,
+                  user=Obj(id=88,guild_permissions=Obj(administrator=False)),
+                  client=self.bot,command=None)
+  with self.assertRaises(v3_ui.CommandChannelRestricted):
+   await v3_ui.command_channel_check(interaction)
+  interaction.channel_id=55
+  self.assertTrue(await v3_ui.command_channel_check(interaction))
+  self.bot.service.set_config(123,'commands_everywhere','1',77)
+  interaction.channel_id=66
+  self.assertTrue(await v3_ui.command_channel_check(interaction))
+ def test_role_admins_reject_dangerous_roles(self):
+  from types import SimpleNamespace as Obj
+  safe=Obj(id=555,name='Moderator',managed=False,is_default=lambda:False,
+           permissions=Obj(administrator=False,manage_roles=False),mention='<@&555>')
+  admin_role=Obj(id=556,name='Admin',managed=False,is_default=lambda:False,
+                 permissions=Obj(administrator=True,manage_roles=False),mention='<@&556>')
+  roles={555:safe,556:admin_role}
+  guild=Obj(id=123,roles=[safe,admin_role],get_role=roles.get)
+  view=v3_ui.RoleAdminsView(77,guild,self.bot)
+  self.assertEqual(view.safe_role(555).id,555)
+  with self.assertRaises(ValueError): view.safe_role(556)
+  with self.assertRaises(ValueError): view.safe_role(999)
  def test_journal_row_has_identity_values_and_actor(self):
   view=v3_ui.LogsView(77)
   row={'kind':'reputation','user':88,'at':0,'delta':300,'old_value':'9500','new_value':'9800','reason':'/act give','actor':77,'channel':55}

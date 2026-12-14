@@ -5,7 +5,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from service import (PERMISSIONS, duration_seconds, MESSAGE_POINTS, DECAY_POINTS,
-                     privilege_label)
+                     privilege_label, TOP_AWARDS)
 from card import render, render_png
 from functools import lru_cache
 
@@ -54,13 +54,41 @@ CATEGORY_COLORS={'all':PURPLE,'reputation':0x35d07f,'text':0x5bc0eb,'voice':0x4a
                  'freeze':0x7fd8ff,'privilege':0x9b6cf0,'reward':0xe8b53c,
                  'antifarm':0xf08a2e,'admin':0x8b8f9a,'notification':0x8b8f9a}
 
+class CommandChannelRestricted(app_commands.CheckFailure):
+    """Команды ограничены настроенным каналом."""
+async def command_channel_check(i):
+    """Проверка канала команд; администраторы и /actadmin не блокируются."""
+    if not getattr(i,'guild',None): return True
+    try:
+        if command_is_admin(i) or admin(i): return True
+        service=i.client.service
+        value=str(service.config(i.guild_id,'commands_everywhere','0')).lower()
+        if value in ('1','true','yes','on','да'): return True
+        channel=service.config(i.guild_id,'command_channel','0')
+    except Exception:
+        # Ошибка настройки не должна оставлять взаимодействие без ответа.
+        log.exception('Не удалось проверить канал команд')
+        return True
+    if not channel or str(channel)=='0': return True
+    if str(i.channel_id)==str(channel): return True
+    raise CommandChannelRestricted(
+        f'Команды доступны только в <#{channel}>. '
+        'Включите «Команды везде» в `/actadmin`, чтобы разрешить их во всех каналах.')
+def command_is_admin(i):
+    """Панель управления не ограничивается каналом команд."""
+    return getattr(getattr(i,'command',None),'qualified_name','')=='actadmin'
 def admin(i):
     if not i.guild: return False
     user=i.user
     member=user if isinstance(user,discord.Member) else getattr(i.guild,'get_member',lambda uid:None)(user.id)
     permissions=getattr(member or user,'guild_permissions',None)
     return bool(permissions and permissions.administrator)
-def allowed(i,permission): return admin(i) or bool(i.guild and i.client.service.has(i.guild.id,i.user.id,permission))
+def allowed(i,permission):
+    if admin(i): return True
+    if not i.guild: return False
+    member=i.user if isinstance(i.user,discord.Member) else getattr(i.guild,'get_member',lambda uid:None)(i.user.id)
+    role_ids=[getattr(role,'id',role) for role in getattr(member,'roles',[]) or []]
+    return bool(i.client.service.has(i.guild.id,i.user.id,permission,role_ids))
 async def answer(i,text):
     """Результат команды виден только отправителю прямо в чате."""
     try:
@@ -107,6 +135,24 @@ def msk_time(timestamp):
     except Exception:
         return datetime.fromtimestamp(int(timestamp),timezone.utc).strftime('%d.%m.%Y %H:%M UTC')
 def fmt_int(value): return f'{int(value):,}'.replace(',',' ')
+def compact_duration(seconds):
+    seconds=max(0,int(seconds or 0)); days,rest=divmod(seconds,86400); hours,rest=divmod(rest,3600); minutes,_=divmod(rest,60)
+    if days: return f'{days} д {hours} ч'
+    if hours: return f'{hours} ч {minutes:02d} мин'
+    if minutes: return f'{minutes} мин'
+    return f'{seconds} сек'
+def remaining_text(seconds):
+    seconds=max(0,int(seconds or 0)); days,rest=divmod(seconds,86400); hours,rest=divmod(rest,3600); minutes,_=divmod(rest,60)
+    parts=[]
+    if days: parts.append(f'{days} {plural(days,("день","дня","дней"))}')
+    if hours: parts.append(f'{hours} {plural(hours,("час","часа","часов"))}')
+    if not parts and minutes: parts.append(f'{minutes} {plural(minutes,("минута","минуты","минут"))}')
+    return ' '.join(parts) or 'меньше минуты'
+def plural(value, forms):
+    value=abs(int(value)); form=forms[2]
+    if value%10==1 and value%100!=11: form=forms[0]
+    elif 2<=value%10<=4 and not 12<=value%100<=14: form=forms[1]
+    return form
 def journal_value(value):
     if value is None: return '—'
     if isinstance(value,bool): return 'да' if value else 'нет'
@@ -357,6 +403,109 @@ class GrantsView(AdminsView):
     """Backward-compatible alias for older imports."""
     pass
 
+class RoleAdminsView(discord.ui.View):
+    """Делегирование полномочий роли: выбор роли и кнопки-переключатели."""
+    BUTTONS=[('give','Начисление'),('delete','Списание'),('reset','Сброс'),('freeze','Заморозка'),
+             ('report','Отчёты'),('weekly','Неделя'),('privileges','Привилегии'),('logs','Журнал')]
+    HELP={'give':'`/act give` — начислять репутацию',
+          'delete':'`/act delete` — списывать репутацию',
+          'reset':'`/act reset` — возвращать базовые очки',
+          'freeze':'`/act freeze` — замораживать начисления',
+          'report':'`/actived` — смотреть чужие отчёты',
+          'weekly':'`/act info` — недельная статистика',
+          'privileges':'`/act vip/premium/support` — управлять привилегиями',
+          'logs':'`/act logs` — просматривать журнал'}
+    def __init__(self,owner,guild,client):
+        super().__init__(timeout=600); self.owner=owner; self.guild=guild; self.client=client; self.role_id=None
+        options=[]
+        for role in (guild.roles if guild else []):
+            if role.is_default() or role.managed or role.permissions.administrator or role.permissions.manage_roles:
+                continue
+            options.append(discord.SelectOption(label=role.name[:100],value=str(role.id),
+                                                description=f'ID {role.id}'[:100]))
+        self.select=discord.ui.Select(row=0,placeholder='Выберите роль для управления правами',
+                                      options=options[:25] or [discord.SelectOption(label='Нет доступных ролей',value='0')],
+                                      disabled=not options)
+        self.select.callback=self.choose
+        self.add_item(self.select)
+        for index,(permission,label) in enumerate(self.BUTTONS):
+            button=discord.ui.Button(label=label,style=discord.ButtonStyle.secondary,row=1+index//4)
+            button.permission=permission
+            button.callback=self.make_toggle(permission)
+            self.add_item(button)
+        self.sync_styles()
+    def make_toggle(self,permission):
+        async def toggle(i): await self.toggle(i,permission)
+        return toggle
+    async def interaction_check(self,i):
+        if i.user.id==self.owner and admin(i): return True
+        await i.response.send_message('Только для администратора сервера.',ephemeral=True); return False
+    def role(self):
+        return self.guild.get_role(self.role_id) if self.guild and self.role_id else None
+    def safe_role(self,role_id):
+        role=self.guild.get_role(int(role_id)) if self.guild else None
+        if not role or role.is_default() or role.managed:
+            raise ValueError('Роль не найдена или недоступна.')
+        if role.permissions.administrator or role.permissions.manage_roles:
+            raise ValueError('Нельзя выдавать полномочия административной роли.')
+        return role
+    def granted(self,permission):
+        if not self.role_id: return False
+        return bool(self.client.db.con.execute(
+            'SELECT 1 FROM v3_role_grants WHERE guild=? AND role=? AND permission=?',
+            (self.guild.id,self.role_id,permission)).fetchone())
+    def sync_styles(self):
+        for child in self.children:
+            permission=getattr(child,'permission',None)
+            if permission:
+                child.style=discord.ButtonStyle.success if self.granted(permission) else discord.ButtonStyle.secondary
+    async def choose(self,i):
+        self.role_id=int(self.select.values[0]) if self.select.values and self.select.values[0]!='0' else None
+        self.sync_styles(); await i.response.edit_message(embed=self.show(i),view=self)
+    async def toggle(self,i,permission):
+        if not self.role_id: return await i.response.send_message('Сначала выберите роль.',ephemeral=True)
+        try: self.safe_role(self.role_id)
+        except ValueError as error: return await i.response.send_message(str(error),ephemeral=True)
+        current=self.granted(permission)
+        i.client.service.grant_role(i.guild_id,self.role_id,permission,i.user.id,not current,getattr(i,'channel_id',None))
+        self.sync_styles(); await i.response.edit_message(embed=self.show(i),view=self)
+    def show(self,i):
+        role=self.role()
+        listed=[f"`{PERMISSION_LABELS[p]}` — {'выдано' if self.granted(p) else 'нет'} · {self.HELP[p]}" for p,_ in self.BUTTONS]
+        title='Администраторы по ролям'
+        head=(f"**Роль:** {role.mention if role else 'не выбрана'}\n"
+              '> Выберите роль списком или введите её ID, затем нажмите кнопки полномочий.')
+        return embed(title,head+'\n\n**Полномочия**\n'+'\n'.join('> '+line for line in listed)[:3600])
+    @discord.ui.button(label='Роль по ID',style=discord.ButtonStyle.secondary,row=3)
+    async def pick_id(self,i,button):
+        async def save(interaction,role_id):
+            value=(role_id or '').strip().strip('<@&>')
+            if not value.isdigit(): raise ValueError('Введите числовой ID роли.')
+            role=self.safe_role(int(value))
+            self.role_id=role.id; self.sync_styles()
+            try:
+                if getattr(interaction,'message',None):
+                    await interaction.message.edit(embed=self.show(interaction),view=self)
+            except discord.HTTPException:
+                log.warning('Не удалось обновить панель ролей',exc_info=True)
+            return f'Выбрана роль {role.mention}.'
+        await i.response.send_modal(InputModal('Роль по ID',[('ID роли','ID роли Discord',True)],save,owner=True))
+    @discord.ui.button(label='Кто с правами',style=discord.ButtonStyle.primary,row=3)
+    async def listing(self,i,button):
+        rows=i.client.db.con.execute('SELECT * FROM v3_role_grants WHERE guild=? ORDER BY role,permission',(i.guild_id,)).fetchall()
+        if not rows:
+            return await i.response.edit_message(embed=embed('Права ролей','Права ролям ещё не выданы.'),view=self)
+        grouped={}
+        for row in rows: grouped.setdefault(row['role'],[]).append(row['permission'])
+        lines=[]
+        for role_id,permissions in grouped.items():
+            role=i.guild.get_role(role_id)
+            who=role.mention if role else f'`{role_id}`'
+            lines.append(f"{who} · {', '.join(PERMISSION_LABELS.get(p,p) for p in permissions)}")
+        await i.response.edit_message(embed=embed('Права ролей','\n'.join(lines)[:3900]),view=self)
+    @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary,row=3)
+    async def back(self,i,button): await i.response.edit_message(embed=panel_embed(i.user),view=AdminPanel())
+
 class ConfirmReset(discord.ui.View):
     def __init__(self,owner): super().__init__(timeout=120); self.owner=owner
     async def interaction_check(self,i):
@@ -536,6 +685,35 @@ class SettingsView(discord.ui.View):
             i.client.service.set_config(i.guild_id,f'privilege_role_{kind}',role.id if role else 0,i.user.id,getattr(i,'channel_id',None))
             return 'Привязка роли сохранена.'
         await i.response.send_modal(InputModal('Роли привилегий',[('Привилегия','vip / support / premium',True),('ID роли','Пусто — отключить привязку',False)],save,owner=True))
+    @discord.ui.button(label='Канал команд',style=discord.ButtonStyle.secondary)
+    async def command_channel(self,i,button):
+        async def save(i,channel):
+            value=(channel or '').strip().strip('<#>')
+            if value:
+                if not value.isdigit(): raise ValueError('Введите ID канала или оставьте поле пустым.')
+                target=i.guild.get_channel(int(value))
+                if target is None: raise ValueError('Канал не найден на сервере.')
+                value=str(target.id)
+            else:
+                value='0'
+            i.client.service.set_config(i.guild_id,'command_channel',value,i.user.id,getattr(i,'channel_id',None))
+            return ('Команды разрешены только в <#%s>.'%value) if value!='0' else 'Ограничение канала снято.'
+        await i.response.send_modal(InputModal('Канал для команд',
+            [('ID канала','Пусто — разрешить во всех каналах',False)],save,owner=True))
+    @discord.ui.button(label='Команды везде',style=discord.ButtonStyle.success)
+    async def commands_everywhere(self,i,button):
+        current=str(i.client.service.config(i.guild_id,'commands_everywhere','0')).lower() in ('1','true','yes','on','да')
+        i.client.service.set_config(i.guild_id,'commands_everywhere','0' if current else '1',i.user.id,getattr(i,'channel_id',None))
+        state='выключены' if current else 'включены'
+        await i.response.edit_message(embed=embed('Настройки активности',
+            f'**Команды везде**\n> Статус: **{state}**\n> Канал команд: '+(
+                f'<#{i.client.service.config(i.guild_id,"command_channel","0")}>'
+                if str(i.client.service.config(i.guild_id,'command_channel','0'))!='0' else 'не ограничен')),
+            view=self)
+    @discord.ui.button(label='Админы по ролям',style=discord.ButtonStyle.primary)
+    async def role_admins(self,i,button):
+        view=RoleAdminsView(i.user.id,i.guild,i.client)
+        await i.response.edit_message(embed=view.show(i),view=view)
     @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary)
     async def back(self,i,button): await i.response.edit_message(embed=panel_embed(i.user),view=AdminPanel())
 
@@ -598,12 +776,12 @@ class Act(app_commands.Group):
         if member.bot: return await i.response.send_message('У ботов нет репутации.',ephemeral=True)
         current=i.client.db.user(i.guild_id,member.id)['rep']; target=int(i.client.service.config(i.guild_id,'start_rep','10000'))
         delta,new=i.client.service.change(i.guild_id,member.id,target-current,'/act reset',i.user.id,channel=getattr(i,'channel_id',None))
+        await answer(i,f'Обнуление {member.mention} выполнено · базовые очки {fmt_int(new)} · изменение {delta:+}.')
         if member.id!=i.user.id:
             await give_notice(member,
                               f'**Репутация обнулена**\n'
                               f'> Участник: {member.mention}\n'
                               f'> Стандартные очки: `{fmt_int(new)}`')
-        await answer(i,f'Обнуление {member.mention} выполнено · базовые очки {fmt_int(new)} · изменение {delta:+}.')
     @app_commands.command(name='freeze',description='Заморозить или разморозить репутацию')
     async def freeze(self,i:discord.Interaction,member:discord.Member,duration:str=None):
         if not await require(i,'freeze'): return
@@ -640,6 +818,8 @@ class Act(app_commands.Group):
         previous=i.client.service.role(i.guild_id,member.id)
         if kind=='normal' and previous=='normal':
             return await answer(i,f'У {member.mention} нет привилегий, которые можно было снять.')
+        # Подтверждаем взаимодействие сразу: выдача роли и запись в БД не должны упираться в лимит Discord.
+        await i.response.defer(ephemeral=True)
         i.client.capture(i.guild)
         i.client.service.set_privilege(i.guild_id,member.id,kind,None if seconds is None else time.time()+seconds,i.user.id,reason or ('/act unprev' if kind=='normal' else f'/act {kind}'),getattr(i,'channel_id',None))
         i.client.capture(i.guild)
@@ -667,6 +847,62 @@ class Act(app_commands.Group):
               f'Срок: {expires}\n'
               f'Коэффициенты: {coefficients_text(i.client.service,i.guild_id,p["kind"])}')
         await answer(i,text)
+    @app_commands.command(name='top',description='Рейтинг активности за неделю или месяц')
+    @app_commands.describe(period='week — неделя, month — месяц',category='all — оба рейтинга, text или voice',limit='5, 10 или 20 участников')
+    async def top(self,i:discord.Interaction,period:str='week',category:str='all',limit:int=10):
+        period=(period or 'week').strip().lower(); category=(category or 'all').strip().lower()
+        if period not in ('week','month'): return await answer(i,'Период: `week` или `month`.')
+        if category not in ('all','text','voice'): return await answer(i,'Категория: `all`, `text` или `voice`.')
+        if limit not in (5,10,20): return await answer(i,'Лимит: 5, 10 или 20.')
+        # На больших базах подсчёт рейтинга может занять больше трёх секунд.
+        await i.response.defer(ephemeral=True)
+        svc=i.client.service; data=svc.top(i.guild_id,period,category)
+        valid={member.id for member in i.guild.members if not member.bot} if i.guild and i.guild.members else None
+        if valid is not None:
+            data['text']=[row for row in data['text'] if row['user'] in valid]
+            data['voice']=[row for row in data['voice'] if row['user'] in valid]
+        info=data['period']; zone=svc.tz(i.guild_id)
+        start=datetime.fromtimestamp(info['start'],timezone.utc).astimezone(zone)
+        end=datetime.fromtimestamp(info['end']-1,timezone.utc).astimezone(zone)
+        period_name='неделя' if period=='week' else 'месяц'
+        lines=[f'**Рейтинг активности · {period_name}**',
+               f'> {info["label"]} · {start:%d.%m %H:%M} — {end:%d.%m %H:%M} ({zone})']
+        if category in ('text','voice'):
+            awards=TOP_AWARDS[period][category]
+            award_text=f'1 место — +{awards[0]} · 2 место — +{awards[1]}'
+        else:
+            award_text=('1 место — +40 за текст и +40 за голос · 2 место — +20 и +20' if period=='week'
+                        else '1 место — +100 за текст и +100 за голос · 2 место — +50 и +50')
+        if category in ('all','text'):
+            lines.append('\n**Текст**')
+            rows=data['text'][:limit]
+            if rows:
+                for place,row in enumerate(rows,1):
+                    lines.append(f'> {place}. <@{row["user"]}> — {fmt_int(row["score"])} {plural(row["score"],("сообщение","сообщения","сообщений"))}')
+            else:
+                lines.append('> Зачтённых сообщений за период нет.')
+        if category in ('all','voice'):
+            lines.append('\n**Голос**')
+            rows=data['voice'][:limit]
+            if rows:
+                for place,row in enumerate(rows,1):
+                    lines.append(f'> {place}. <@{row["user"]}> — {compact_duration(row["score"])}')
+                    if row['group_seconds'] or row['solo_seconds']:
+                        lines.append(f'> групповое {compact_duration(row["group_seconds"])} · одиночное {compact_duration(row["solo_seconds"])}')
+            else:
+                lines.append('> Подтверждённого голосового времени за период нет.')
+        positions=[]
+        for key,label in (('text','тексте'),('voice','голосе')):
+            if category not in ('all',key): continue
+            place=next((index for index,row in enumerate(data[key],1) if row['user']==i.user.id),None)
+            positions.append(f'{place} место в {label}' if place else f'нет в {label}')
+        lines.append('\n**Ваша позиция:** '+(' · '.join(positions) if positions else 'категория не выбрана'))
+        lines.append(f'**Награды:** {award_text}')
+        lines.append(f'**До завершения периода:** {remaining_text(info["end"]-time.time())}')
+        text='\n'.join(lines)
+        if len(text)>1900: text=text[:1897]+'…'
+        await answer(i,text)
+
     @app_commands.command(name='info',description='Недельная статистика')
     async def info(self,i:discord.Interaction,member:discord.Member):
         if not await require(i,'weekly'): return
@@ -696,13 +932,13 @@ class Act(app_commands.Group):
         name=i.client.service.config(i.guild_id,'report_command','active')
         groups=[
             ('РЕПУТАЦИЯ',[('give','`/act give @пользователь N` — начислить очки'),('delete','`/act delete @пользователь N` — списать очки'),('reset','`/act reset @пользователь` — вернуть базовые очки')]),
-            ('СТАТИСТИКА',[('weekly','`/act info @пользователь` — недельная статистика'),('report','`/actived @пользователь` — чужой отчёт')]),
+            ('СТАТИСТИКА',[('weekly','`/act info @пользователь` — недельная статистика'),('report','`/actived @пользователь` — чужой отчёт'),(None,'`/act top [week/month] [all/text/voice] [5/10/20]` — рейтинг активности')]),
             ('ПРИВИЛЕГИИ',[('privileges','`/act vip @пользователь [срок]` — выдать VIP'),('privileges','`/act premium @пользователь [срок]` — выдать Premium'),('privileges','`/act support @пользователь [срок]` — выдать Support'),('privileges','`/act unprev @пользователь [причина]` — снять привилегию'),('privileges','`/act previnfo @пользователь` — информация о привилегии')]),
             ('УПРАВЛЕНИЕ',[('freeze','`/act freeze @пользователь [30m/2h/7d]` — заморозка'),('logs','`/act logs` — журнал активности')]),
         ]
         lines=[f'Activity Nexoria · команды\nЛичный отчёт — `/{name}`']
         for title,items in groups:
-            visible=[text for permission,text in items if allowed(i,permission)]
+            visible=[text for permission,text in items if permission is None or allowed(i,permission)]
             if visible: lines.append(f'\n• {title}\n'+'\n'.join(visible))
         if admin(i): lines.append('\n• Панель управления — `/actadmin`')
         await answer(i,'\n'.join(lines))

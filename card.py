@@ -5,10 +5,13 @@ import base64
 import functools
 import io
 import json
+import logging
 import math
 import os
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+log = logging.getLogger("activebot.card")
 
 from db import MAX_REP
 
@@ -115,7 +118,9 @@ def _uv_color(texture, uv):
     if x2 <= x1 or y2 <= y1:
         return (217, 138, 28, 255)
     crop = texture.crop((x1, y1, x2, y2))
-    pixels = [p for p in crop.get_flattened_data() if p[3] > 10]
+    # get_flattened_data() есть в Pillow 12, getdata() — во всех поддерживаемых версиях.
+    source = crop.get_flattened_data() if hasattr(crop, "get_flattened_data") else crop.getdata()
+    pixels = [p for p in source if p[3] > 10]
     if not pixels:
         return (217, 138, 28, 255)
     count = len(pixels)
@@ -128,31 +133,35 @@ def crown_model():
     try:
         with open(CROWN_PATH, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+        texture = None
+        for item in data.get("textures", []):
+            source = item.get("source", "")
+            if source.startswith("data:"):
+                raw = base64.b64decode(source.split(",", 1)[1])
+                texture = Image.open(io.BytesIO(raw)).convert("RGBA")
+                break
+        if texture is None:
+            texture = Image.new("RGBA", (16, 16), (217, 138, 28, 255))
+        cubes = []
+        for element in data.get("elements", []):
+            x1, y1, z1 = element["from"]
+            x2, y2, z2 = element["to"]
+            origin = element.get("origin", (0, 0, 0))
+            rotation = element.get("rotation", (0, 0, 0))
+            yaw = rotation[1] if len(rotation) > 1 else 0
+            for key, (points, normal) in CROWN_FACES.items():
+                face = element.get("faces", {}).get(key)
+                if not face:
+                    continue
+                color = _uv_color(texture, face["uv"])
+                shade = CROWN_SHADE[key]
+                color = (min(255, int(color[0] * shade)), min(255, int(color[1] * shade)),
+                         min(255, int(color[2] * shade)), color[3])
+                cubes.append((x1, y1, z1, x2, y2, z2, origin, yaw, points, normal, color))
+        return cubes
+    except Exception:  # битая или отсутствующая модель не должна ломать отчёт
+        log.exception("Не удалось прочитать 3D-модель короны")
         return []
-    texture = None
-    for item in data.get("textures", []):
-        source = item.get("source", "")
-        if source.startswith("data:"):
-            raw = base64.b64decode(source.split(",", 1)[1])
-            texture = Image.open(io.BytesIO(raw)).convert("RGBA")
-            break
-    if texture is None:
-        texture = Image.new("RGBA", (16, 16), (217, 138, 28, 255))
-    cubes = []
-    for element in data.get("elements", []):
-        x1, y1, z1 = element["from"]
-        x2, y2, z2 = element["to"]
-        origin = element.get("origin", (0, 0, 0))
-        rotation = element.get("rotation", (0, 0, 0))
-        yaw = rotation[1] if len(rotation) > 1 else 0
-        for key, (points, normal) in CROWN_FACES.items():
-            color = _uv_color(texture, element["faces"][key]["uv"])
-            shade = CROWN_SHADE[key]
-            color = (min(255, int(color[0] * shade)), min(255, int(color[1] * shade)),
-                     min(255, int(color[2] * shade)), color[3])
-            cubes.append((x1, y1, z1, x2, y2, z2, origin, yaw, points, normal, color))
-    return cubes
 
 
 def _rotate_crown_y(point, degrees, origin=(0, 0, 0)):
@@ -224,6 +233,7 @@ def crown_frame(index, size=58, pitch=-2.0, yaw_base=22.0, zoom=0.98):
     return canvas.resize((size, size), Image.Resampling.LANCZOS)
 
 
+@functools.lru_cache(maxsize=8)
 def emerald_asset(size):
     """Пиксельный изумруд из assets/emerald.png, очищенный от белого фона."""
     path = os.path.join(HERE, "assets", "emerald.png")
@@ -236,6 +246,41 @@ def emerald_asset(size):
     canvas.alpha_composite(image, ((size[0] - image.width) // 2,
                                    (size[1] - image.height) // 2))
     return canvas
+
+
+@functools.lru_cache(maxsize=8)
+def money_face_asset(size):
+    """Анимированный смайлик «деньги» для Premium (assets/money_face.png)."""
+    path = os.path.join(HERE, "assets", "money_face.png")
+    try:
+        image = Image.open(path).convert("RGBA")
+    except OSError:
+        return Image.new("RGBA", size, (0, 0, 0, 0))
+    image = image.resize(size, Image.Resampling.LANCZOS)
+    return image
+
+
+@functools.lru_cache(maxsize=1)
+def shield_sheet():
+    """Готовые кадры 3D-щита Support (assets/shield_frames.png)."""
+    path = os.path.join(HERE, "assets", "shield_frames.png")
+    try:
+        return Image.open(path).convert("RGBA")
+    except OSError:
+        log.exception("Не удалось прочитать кадры 3D-щита")
+        return None
+
+
+@functools.lru_cache(maxsize=96)
+def shield_frame(index, size=58):
+    sheet = shield_sheet()
+    if sheet is None or sheet.height <= 0:
+        return Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    count = max(1, sheet.width // sheet.height)
+    frame_width = sheet.width // count
+    index %= count
+    crop = sheet.crop((index * frame_width, 0, (index + 1) * frame_width, sheet.height))
+    return crop.resize((size, size), Image.Resampling.LANCZOS)
 
 
 # ---------- 3D-значок ----------
@@ -382,7 +427,7 @@ def privilege_color(kind):
     return PRIVILEGE_STYLE.get(kind, {"text": (255, 255, 255)})["text"]
 
 
-BADGE_SIZE = {"vip": (72, 72), "premium": (64, 78), "support": (58, 58)}
+BADGE_SIZE = {"vip": (72, 72), "premium": (64, 64), "support": (58, 58)}
 
 
 def privilege_badge_size(kind):
@@ -405,7 +450,7 @@ def privilege_badge_position(kind):
 
 
 def privilege_badge(kind, phase=0.0):
-    """Живые знаки привилегий: 3D-корона VIP, изумруд Premium и щит Support."""
+    """Живые знаки привилегий: 3D-корона VIP, смайлик Premium и 3D-щит Support."""
     icon_w, icon_h = privilege_badge_size(kind)
     pulse = 0.5 + 0.5 * math.sin(phase * math.tau)
     canvas = Image.new("RGBA", (icon_w, icon_h), (0, 0, 0, 0))
@@ -422,49 +467,29 @@ def privilege_badge(kind, phase=0.0):
 
     if kind == "premium":
         halo = Image.new("RGBA", (icon_w, icon_h), (0, 0, 0, 0))
-        ImageDraw.Draw(halo).ellipse((5, 7, icon_w - 5, icon_h - 7),
+        ImageDraw.Draw(halo).ellipse((5, 6, icon_w - 5, icon_h - 6),
                                      fill=(36, 220, 150, int(30 + 36 * pulse)))
         canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(8)))
-        emerald = emerald_asset((50, 62))
-        scale = 1.0 + 0.035 * math.sin(phase * math.tau)
-        emerald = emerald.resize((max(1, int(emerald.width * scale)),
-                                  max(1, int(emerald.height * scale))),
-                                 Image.Resampling.LANCZOS)
+        face = money_face_asset((58, 58))
+        scale = 1.0 + 0.04 * math.sin(phase * math.tau)
+        face = face.resize((max(1, int(face.width * scale)),
+                            max(1, int(face.height * scale))),
+                           Image.Resampling.LANCZOS)
         float_y = int(round(2 * math.sin(phase * math.tau)))
-        canvas.alpha_composite(emerald, ((icon_w - emerald.width) // 2,
-                                         (icon_h - emerald.height) // 2 + float_y))
+        canvas.alpha_composite(face, ((icon_w - face.width) // 2,
+                                      (icon_h - face.height) // 2 + float_y))
         return canvas
 
-    # Support — объёмный щит, как и раньше.
+    # Support — 3D-щит из Blockbench-модели (кадры запечены в shield_frames.png).
     style = PRIVILEGE_STYLE["support"]
-    top, bottom = style["top"], style["bottom"]
-    edge, glow_color = style["edge"], style["glow"]
-    scale = 6
-    n = 58 * scale
-    cx = cy = n / 2
-    points = [(50, 4), (92, 18), (86, 58), (50, 96), (14, 58), (8, 18)]
-
-    def P(items):
-        return [(x / 100 * n, y / 100 * n) for x, y in items]
-
-    shape_points = P(points)
-    mask = Image.new("L", (n, n), 0)
-    ImageDraw.Draw(mask).polygon(shape_points, fill=255)
-    glow_layer = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    ImageDraw.Draw(glow_layer).polygon(shape_points, fill=glow_color + (255,))
-    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(n * 0.055))
-    body = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    body.paste(gradient((n, n), top, bottom).convert("RGBA"), (0, 0), mask)
-    draw = ImageDraw.Draw(body)
-    draw.line(shape_points + [shape_points[0]], fill=edge + (235,), width=max(2, int(n * 0.018)))
-    draw.line(P([(50, 10), (50, 88)]), fill=(235, 253, 255, 200), width=max(3, int(n * 0.02)))
-    draw.line(P([(16, 44), (50, 52), (84, 44)]), fill=(235, 253, 255, 180), width=max(2, int(n * 0.016)))
-    draw.line(P([(50, 20), (22, 30), (18, 54), (50, 86), (82, 54), (78, 30), (50, 20)]),
-              fill=(235, 253, 255, 130), width=max(2, int(n * 0.01)))
-    badge = Image.alpha_composite(glow_layer, body)
-    badge = badge.rotate(9 * math.sin(phase * math.tau), resample=Image.Resampling.BICUBIC,
-                         center=(cx, cy))
-    return badge.resize((icon_w, icon_h), Image.Resampling.LANCZOS)
+    halo = Image.new("RGBA", (icon_w, icon_h), (0, 0, 0, 0))
+    ImageDraw.Draw(halo).ellipse((5, 6, icon_w - 5, icon_h - 6),
+                                 fill=style["glow"] + (int(24 + 30 * pulse),))
+    canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(7)))
+    index = int(round(phase * FRAMES)) % FRAMES
+    bob = int(round(1.5 * math.sin(phase * math.tau)))
+    canvas.alpha_composite(shield_frame(index, icon_w), (0, bob))
+    return canvas
 
 
 def snowflake(phase):
@@ -601,8 +626,16 @@ def background(name, rep, thresholds, avatar_bytes, mood, maximum=MAX_REP, privi
                   fill=(205, 170, 250, 255))
         if px - last_label >= 70:
             label = "∞" if privilege == "premium" and t == maximum else f"{t:,}".replace(",", " ")
-            d.text((px, bottom + 24), label, font=font(17, "SemiBold"),
-                   fill=(206, 190, 232, 255), anchor="ma")
+            label_font = font(17, "SemiBold")
+            text_width = label_font.getlength(label)
+            label_x, anchor = px, "ma"
+            # Крайние подписи прижимаем к шкале, чтобы «15 000» не выходило за рамку.
+            if px + text_width / 2 > right:
+                label_x, anchor = right, "ra"
+            elif px - text_width / 2 < left:
+                label_x, anchor = left, "la"
+            d.text((label_x, bottom + 24), label, font=label_font,
+                   fill=(206, 190, 232, 255), anchor=anchor)
             last_label = px
     return img
 

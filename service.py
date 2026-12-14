@@ -13,6 +13,11 @@ DECAY_POINTS = {'normal':200,'vip':150,'support':125,'premium':100}
 PERMISSIONS = {'give','delete','reset','freeze','report','weekly','privileges','logs'}
 DURATION = re.compile(r'^(\d+)([smhd])$')
 PRIVILEGE_LABELS = {'normal':'Обычная','vip':'VIP','support':'Support','premium':'Premium'}
+MONTHS = ('','январь','февраль','март','апрель','май','июнь','июль','август',
+          'сентябрь','октябрь','ноябрь','декабрь')
+TOP_AWARDS = {'week': {'text': (40, 20), 'voice': (40, 20)},
+              'month': {'text': (100, 50), 'voice': (100, 50)}}
+PERIOD_LABELS = {'week': 'неделя', 'month': 'месяц'}
 
 def privilege_label(kind):
     return PRIVILEGE_LABELS.get(kind, str(kind).title())
@@ -41,12 +46,14 @@ class Service:
         CREATE TABLE IF NOT EXISTS v3_config(guild INTEGER,key TEXT,value TEXT NOT NULL,PRIMARY KEY(guild,key));
         CREATE TABLE IF NOT EXISTS v3_notice(id INTEGER PRIMARY KEY AUTOINCREMENT,guild INTEGER,user INTEGER,kind TEXT,text TEXT,status TEXT NOT NULL DEFAULT 'pending',created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS v3_grants(guild INTEGER,user INTEGER,permission TEXT,grantor INTEGER,created REAL,PRIMARY KEY(guild,user,permission));
+        CREATE TABLE IF NOT EXISTS v3_role_grants(guild INTEGER,role INTEGER,permission TEXT,grantor INTEGER,created REAL,PRIMARY KEY(guild,role,permission));
         CREATE TABLE IF NOT EXISTS v3_privileges(guild INTEGER,user INTEGER,kind TEXT,created REAL,expires REAL,grantor INTEGER,PRIMARY KEY(guild,user));
         CREATE TABLE IF NOT EXISTS v3_freeze(guild INTEGER,user INTEGER,created REAL,expires REAL,grantor INTEGER,PRIMARY KEY(guild,user));
         CREATE TABLE IF NOT EXISTS v3_log(id INTEGER PRIMARY KEY AUTOINCREMENT,guild INTEGER NOT NULL,user INTEGER,at REAL NOT NULL,kind TEXT NOT NULL,delta INTEGER,old_value TEXT,new_value TEXT,reason TEXT,actor INTEGER,channel INTEGER);
         CREATE INDEX IF NOT EXISTS v3_log_guild_time ON v3_log(guild,at);
         CREATE TABLE IF NOT EXISTS v3_message(guild INTEGER,user INTEGER,message INTEGER,at REAL,day TEXT,credited INTEGER,content_hash TEXT,PRIMARY KEY(guild,message));
         CREATE INDEX IF NOT EXISTS v3_msg_day ON v3_message(guild,user,day,credited);
+        CREATE INDEX IF NOT EXISTS v3_msg_top ON v3_message(guild,credited,at,user);
         CREATE TABLE IF NOT EXISTS v3_daily_stats(guild INTEGER,user INTEGER,day TEXT,messages INTEGER NOT NULL DEFAULT 0,voice_seconds REAL NOT NULL DEFAULT 0,group_seconds REAL NOT NULL DEFAULT 0,solo_seconds REAL NOT NULL DEFAULT 0,afk_seconds REAL NOT NULL DEFAULT 0,voice_points TEXT NOT NULL DEFAULT '0',PRIMARY KEY(guild,user,day));
         CREATE TABLE IF NOT EXISTS v3_report_calls(guild INTEGER,user INTEGER,subject INTEGER,at REAL);
         CREATE TABLE IF NOT EXISTS v3_reward(guild INTEGER,role INTEGER,threshold INTEGER,name TEXT NOT NULL DEFAULT '',duration INTEGER,remove_below INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(guild,role));
@@ -54,6 +61,11 @@ class Service:
         CREATE TABLE IF NOT EXISTS v3_reward_history(guild INTEGER,user INTEGER,role INTEGER,created REAL,expires REAL,removed REAL,PRIMARY KEY(guild,user,role,created));
         CREATE TABLE IF NOT EXISTS v3_voice_sessions(guild INTEGER,user INTEGER,current_seconds REAL NOT NULL DEFAULT 0,record_seconds REAL NOT NULL DEFAULT 0,connected INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(guild,user));
         CREATE TABLE IF NOT EXISTS v3_observation(guild INTEGER,user INTEGER,observed_inactive REAL NOT NULL DEFAULT 0,PRIMARY KEY(guild,user));
+        CREATE TABLE IF NOT EXISTS v3_rep_warning(guild INTEGER,user INTEGER,last_value INTEGER NOT NULL,PRIMARY KEY(guild,user));
+        CREATE TABLE IF NOT EXISTS v3_top_awards(id INTEGER PRIMARY KEY AUTOINCREMENT,guild INTEGER NOT NULL,user INTEGER NOT NULL,period_type TEXT NOT NULL,period_id TEXT NOT NULL,category TEXT NOT NULL,place INTEGER NOT NULL,points INTEGER NOT NULL,created REAL NOT NULL,UNIQUE(guild,period_type,period_id,category,user));
+        CREATE TABLE IF NOT EXISTS v3_top_periods(guild INTEGER NOT NULL,period_type TEXT NOT NULL,period_id TEXT NOT NULL,category TEXT NOT NULL,finished REAL NOT NULL,winners TEXT NOT NULL DEFAULT '',PRIMARY KEY(guild,period_type,period_id,category));
+        CREATE TABLE IF NOT EXISTS voice_ledger(id TEXT PRIMARY KEY,guild INTEGER NOT NULL,user INTEGER NOT NULL,day TEXT NOT NULL,mode TEXT NOT NULL,seconds TEXT NOT NULL,points TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS v3_voice_top ON voice_ledger(guild,day,user,mode);
         ''')
         # Preserve legacy rewards and the existing administrators' basic adjustment rights.
         self.con.execute("INSERT OR IGNORE INTO v3_reward(guild,role,threshold) SELECT guild,role,threshold FROM rewards")
@@ -87,8 +99,21 @@ class Service:
                      guild,user,kind,delta,old,new,reason or '—',actor or 'система',channel or '—')
     def _queue(self,guild,user,kind,text):
         self.con.execute('INSERT INTO v3_notice(guild,user,kind,text,created) VALUES(?,?,?,?,?)',(guild,user,kind,text,self.clock()))
-    def has(self,guild,user,permission):
-        return bool(self.con.execute('SELECT 1 FROM v3_grants WHERE guild=? AND user=? AND permission=?',(guild,user,permission)).fetchone())
+    def has(self,guild,user,permission,role_ids=None):
+        if self.con.execute('SELECT 1 FROM v3_grants WHERE guild=? AND user=? AND permission=?',(guild,user,permission)).fetchone():
+            return True
+        roles=list(role_ids or ())
+        if roles:
+            marks=','.join('?'*len(roles))
+            return bool(self.con.execute(f'SELECT 1 FROM v3_role_grants WHERE guild=? AND permission=? AND role IN ({marks})',
+                                         (guild,permission,*roles)).fetchone())
+        return False
+    def grant_role(self,guild,role,permission,actor,enabled=True,channel=None):
+        if permission not in PERMISSIONS: raise ValueError('Неизвестное полномочие')
+        with self.con:
+            if enabled: self.con.execute('INSERT OR REPLACE INTO v3_role_grants VALUES(?,?,?,?,?)',(guild,role,permission,actor,self.clock()))
+            else: self.con.execute('DELETE FROM v3_role_grants WHERE guild=? AND role=? AND permission=?',(guild,role,permission))
+            self._log(guild,None,'grant',None,not enabled,enabled,f'role:{role}:{permission}',actor,channel)
     def grant(self,guild,user,permission,actor,enabled=True,channel=None):
         if permission not in PERMISSIONS: raise ValueError('Неизвестное полномочие')
         with self.con:
@@ -187,12 +212,23 @@ class Service:
         self.con.execute('UPDATE users SET rep=?,peak=?,notified=? WHERE guild=? AND user=?',(new,peak,notified,guild,user))
         kind={'message':'message','inactivity':'inactivity'}.get(reason,'reputation')
         self._log(guild,user,kind,new-old,old,new,reason,actor,channel)
-        if reason=='inactivity' and old>peak/2>=new and not row['notified']:
-            self.con.execute('UPDATE users SET notified=1 WHERE guild=? AND user=?',(guild,user))
-            self._queue(guild,user,'low_reputation',
-                        f'**Репутация снижается**\n'
-                        f'> Текущее значение: `{new}` / `{maximum}`\n'
-                        f'> Проявляйте активность в текстовых и голосовых каналах.')
+        if new < old and new < 5000:
+            # Ниже 5000 напоминаем не чаще, чем раз в 250 очков падения.
+            warned=self.con.execute('SELECT last_value FROM v3_rep_warning WHERE guild=? AND user=?',(guild,user)).fetchone()
+            last=warned[0] if warned else None
+            if last is None or last-new>=250:
+                self.con.execute('INSERT OR REPLACE INTO v3_rep_warning VALUES(?,?,?)',(guild,user,new))
+                next_mark=max(0,new-250)
+                current_text=f'{new:,}'.replace(',',' ')
+                maximum_text=f'{maximum:,}'.replace(',',' ')
+                next_text=f'{next_mark:,}'.replace(',',' ')
+                self._queue(guild,user,'low_reputation',
+                            '**Репутация снижается**\n'
+                            f'> Текущее значение: `{current_text}` / `{maximum_text}`\n'
+                            f'> Следующее напоминание: ниже `{next_text}`\n'
+                            '> Повышайте активность в текстовых и голосовых каналах.')
+        elif new >= 5000:
+            self.con.execute('DELETE FROM v3_rep_warning WHERE guild=? AND user=?',(guild,user))
         return new-old,new
     def change(self,guild,user,delta,reason,actor=None,automatic=False,channel=None):
         self.db.user(guild,user)
@@ -232,6 +268,125 @@ class Service:
             value=row[0]+elapsed; periods=int(value//86400)
             self.con.execute('UPDATE v3_observation SET observed_inactive=? WHERE guild=? AND user=?',(value-periods*86400,guild,user))
             return self._change_inside(guild,user,-DECAY_POINTS[role]*periods,'inactivity') if periods else None
+
+    # ---------- Рейтинг активности /act top ----------
+    def period_bounds(self,guild,period_type='week',now=None):
+        """Границы периода по часовому поясу сервера (начало включительно)."""
+        if period_type not in ('week','month'):
+            raise ValueError('Период: week или month.')
+        ts=self.clock() if now is None else now
+        zone=self.tz(guild)
+        local=datetime.fromtimestamp(ts,timezone.utc).astimezone(zone)
+        if period_type=='week':
+            first=local.date()-timedelta(days=local.date().weekday())
+            start=datetime.combine(first,datetime.min.time(),zone)
+            end=datetime.combine(first+timedelta(days=7),datetime.min.time(),zone)
+            iso=first.isocalendar()
+            period_id=f'{iso[0]}-W{iso[1]:02d}'
+            label=f'{iso[1]}-я неделя {iso[0]}'
+        else:
+            first=local.date().replace(day=1)
+            start=datetime.combine(first,datetime.min.time(),zone)
+            after=(first.replace(day=28)+timedelta(days=4)).replace(day=1)
+            end=datetime.combine(after,datetime.min.time(),zone)
+            period_id=f'{first.year}-{first.month:02d}'
+            label=f'{MONTHS[first.month]} {first.year}'
+        return {'type':period_type,'id':period_id,'label':label,
+                'start':start.timestamp(),'end':end.timestamp(),
+                'start_date':start.date().isoformat(),
+                'end_date':(end.date()-timedelta(days=1)).isoformat()}
+
+    def previous_period(self,guild,period_type='week',now=None):
+        current=self.period_bounds(guild,period_type,now)
+        return self.period_bounds(guild,period_type,current['start']-1)
+
+    def top_text(self,guild,start,end):
+        return self.con.execute(
+            'SELECT user,COUNT(*) AS score FROM v3_message '
+            'WHERE guild=? AND credited=1 AND at>=? AND at<? '
+            'GROUP BY user ORDER BY score DESC,user ASC',
+            (guild,start,end)).fetchall()
+
+    def top_voice(self,guild,start_date,end_date):
+        rows=self.con.execute(
+            "SELECT user,"
+            "COALESCE(SUM(CASE WHEN mode='group' THEN CAST(seconds AS REAL) ELSE 0 END),0) AS group_seconds,"
+            "COALESCE(SUM(CASE WHEN mode='solo' THEN CAST(seconds AS REAL) ELSE 0 END),0) AS solo_seconds,"
+            "COALESCE(SUM(CASE WHEN mode='afk' THEN CAST(seconds AS REAL) ELSE 0 END),0) AS afk_seconds "
+            'FROM voice_ledger WHERE guild=? AND day>=? AND day<=? '
+            'GROUP BY user',
+            (guild,start_date,end_date)).fetchall()
+        result=[]
+        for row in rows:
+            score=row['group_seconds']+row['solo_seconds']*0.2
+            if score<=0:
+                continue
+            result.append({'user':row['user'],'score':score,
+                           'group_seconds':row['group_seconds'],
+                           'solo_seconds':row['solo_seconds'],
+                           'afk_seconds':row['afk_seconds']})
+        result.sort(key=lambda item:(-item['score'],item['user']))
+        return result
+
+    def top(self,guild,period_type='week',category='all',now=None):
+        period=self.period_bounds(guild,period_type,now)
+        result={'period':period,'text':[],'voice':[]}
+        if category in ('all','text'):
+            result['text']=[{'user':row['user'],'score':row['score']} for row in self.top_text(guild,period['start'],period['end'])]
+        if category in ('all','voice'):
+            result['voice']=self.top_voice(guild,period['start_date'],period['end_date'])
+        return result
+
+    def _top_reason(self,period_type,category,place):
+        return f"activity_top:{period_type}:{category}:{'first' if place==1 else 'second'}"
+
+    def finalize_top(self,guild,member_ids=None,now=None):
+        """Закрывает прошедшие неделю и месяц, выдавая награды ровно один раз."""
+        awarded=[]
+        for period_type in ('week','month'):
+            period=self.previous_period(guild,period_type,now)
+            for category in ('text','voice'):
+                finished=self.con.execute('SELECT 1 FROM v3_top_periods WHERE guild=? AND period_type=? AND period_id=? AND category=?',
+                                          (guild,period_type,period['id'],category)).fetchone()
+                if finished:
+                    continue
+                rows=(self.top_text(guild,period['start'],period['end']) if category=='text'
+                      else self.top_voice(guild,period['start_date'],period['end_date']))
+                if member_ids is not None:
+                    rows=[row for row in rows if row['user'] in member_ids]
+                rows=[row for row in rows if not self.frozen(guild,row['user'])]
+                winners=[]
+                for place,row in enumerate(rows[:2],1):
+                    points=TOP_AWARDS[period_type][category][place-1]
+                    user=row['user']
+                    if not points:
+                        continue
+                    with self.con:
+                        inserted=self.con.execute(
+                            'INSERT OR IGNORE INTO v3_top_awards(guild,user,period_type,period_id,category,place,points,created) '
+                            'VALUES(?,?,?,?,?,?,?,?)',
+                            (guild,user,period_type,period['id'],category,place,points,self.clock())).rowcount
+                    if not inserted:
+                        winners.append(f'{user}:{place}:{points}')
+                        continue
+                    reason=self._top_reason(period_type,category,place)
+                    delta,new=self.change(guild,user,points,reason,automatic=True)
+                    winners.append(f'{user}:{place}:{points}')
+                    place_text='1' if place==1 else '2'
+                    category_text='текстовом' if category=='text' else 'голосовом'
+                    balance=f'{new:,}'.replace(',',' ')
+                    self._queue(guild,user,'top_award',
+                                f'**Топ активности · {PERIOD_LABELS[period_type]}**\n'
+                                f'> Место: {place_text} в {category_text} рейтинге\n'
+                                f'> Период: {period["label"]}\n'
+                                f'> Награда: +{points} репутации\n'
+                                f'> Новый баланс: {balance}')
+                    awarded.append({'user':user,'place':place,'points':points,'delta':delta,
+                                    'period_type':period_type,'category':category,'period_id':period['id']})
+                with self.con:
+                    self.con.execute('INSERT OR REPLACE INTO v3_top_periods VALUES(?,?,?,?,?,?)',
+                                     (guild,period_type,period['id'],category,self.clock(),','.join(winners)))
+        return awarded
 
     def voice_interval(self,guild,user,start,end,mode):
         if end<=start: return

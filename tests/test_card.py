@@ -1,5 +1,5 @@
 import unittest
-from card import display_rep, mood_for, render, reputation_colors
+from card import display_rep, mood_for, privilege_badge, privilege_badge_size, render, reputation_colors
 from PIL import Image
 class CardTests(unittest.TestCase):
  def test_boundaries(self):
@@ -19,3 +19,12 @@ class CardTests(unittest.TestCase):
   shown=display_rep(0,15000,'premium')
   self.assertEqual(reputation_colors(shown,15000)[0],(118,238,156))
   self.assertEqual(mood_for(shown,15000)[1],'delight')
+ def test_premium_and_support_badges_render(self):
+  for kind in ('premium','support'):
+   badge=privilege_badge(kind,0.25)
+   self.assertEqual(badge.size,privilege_badge_size(kind))
+   self.assertIsNotNone(badge.getchannel('A').getbbox())
+ def test_cards_with_privileges_render(self):
+  for kind in ('vip','premium','support'):
+   result=render('user',10000,[3000,5000,7000,10000,15000],maximum=15000,privilege=kind)
+   self.assertEqual(Image.open(result).format,'GIF')
