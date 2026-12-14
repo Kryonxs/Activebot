@@ -77,16 +77,43 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
   state={'done':False}
   async def deferred(**kwargs): state['done']=True
   response=Obj(defer=AsyncMock(side_effect=deferred),send_message=AsyncMock(),is_done=lambda:state['done'])
-  guild=Obj(id=123,members=[])
+  guild=Obj(id=123,name='Nexoria',members=[],icon=Obj(url='https://cdn.example/icon.png'))
   interaction=Obj(guild=guild,guild_id=123,user=Obj(id=77),client=self.bot,response=response,
                   followup=Obj(send=AsyncMock()),channel_id=55)
   group=v3_ui.Act();await group.top.callback(group,interaction,'week','all',10)
   response.defer.assert_awaited_once()
-  text=interaction.followup.send.await_args.args[0]
-  self.assertIn('Рейтинг активности',text);self.assertIn('Зачтённых сообщений',text)
-  self.assertIn('Награды',text);self.assertIn('До завершения периода',text)
-  self.assertTrue(interaction.followup.send.await_args.kwargs['ephemeral'])
+  kwargs=interaction.followup.send.await_args.kwargs; embeds=kwargs['embeds']
+  self.assertEqual([e.title for e in embeds],['🔊 Топ · Голосовой чат','💬 Топ · Общий письменный чат'])
+  self.assertTrue(all(e.colour.value==v3_ui.PURPLE for e in embeds))
+  self.assertTrue(all(e.thumbnail.url=='https://cdn.example/icon.png' for e in embeds))
+  self.assertIn('За этот период данных нет',embeds[0].description)
+  self.assertEqual(embeds[0].fields[0].name,'Ваша позиция')
+  self.assertIn('Nexoria',embeds[0].footer.text)
+  self.assertIn('Награды',embeds[0].footer.text)
+  self.assertTrue(kwargs['ephemeral'])
+  self.assertIsInstance(kwargs['allowed_mentions'],discord.AllowedMentions)
   response.send_message.assert_not_awaited()
+ async def test_top_command_voice_list_and_position(self):
+  from types import SimpleNamespace as Obj
+  from unittest.mock import AsyncMock
+  import time
+  from datetime import datetime, timezone
+  day=datetime.now(timezone.utc).date().isoformat()
+  self.bot.db.con.execute('INSERT INTO voice_ledger VALUES(?,?,?,?,?,?,?)',
+                          ('test',123,88,day,'group','9000','0'))
+  self.bot.db.con.commit()
+  state={'done':False}
+  async def deferred(**kwargs): state['done']=True
+  response=Obj(defer=AsyncMock(side_effect=deferred),send_message=AsyncMock(),is_done=lambda:state['done'])
+  guild=Obj(id=123,members=[Obj(id=88,bot=False)],icon=None)
+  interaction=Obj(guild=guild,guild_id=123,user=Obj(id=88),client=self.bot,response=response,
+                  followup=Obj(send=AsyncMock()),channel_id=55)
+  group=v3_ui.Act();await group.top.callback(group,interaction,'week','voice',10)
+  embeds=interaction.followup.send.await_args.kwargs['embeds']
+  self.assertEqual(len(embeds),1)
+  self.assertIn('1. <@88> — 2 ч 30 мин',embeds[0].description)
+  self.assertIn('#1',embeds[0].fields[0].value)
+  self.assertIsNone(embeds[0].thumbnail.url if embeds[0].thumbnail else None)
  async def test_command_channel_restriction(self):
   from types import SimpleNamespace as Obj
   self.bot.service.set_config(123,'command_channel','55',77)

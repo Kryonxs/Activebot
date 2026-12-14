@@ -153,6 +153,48 @@ def plural(value, forms):
     if value%10==1 and value%100!=11: form=forms[0]
     elif 2<=value%10<=4 and not 12<=value%100<=14: form=forms[1]
     return form
+TOP_CATEGORY_TITLES={
+    'voice':('🔊 Топ · Голосовой чат','Пользователи, которые больше всех сидели в голосовых каналах.'),
+    'text':('💬 Топ · Общий письменный чат','Пользователи, которые больше всех писали в текстовых каналах.'),
+}
+def top_duration(seconds):
+    seconds=max(0,int(seconds or 0)); hours,rest=divmod(seconds,3600); minutes=rest//60
+    return f'{hours} ч {minutes:02d} мин' if hours else f'{minutes} мин'
+def top_embed(guild,kind,rows,period,limit,viewer_id,start,end,zone,now):
+    title,subtitle=TOP_CATEGORY_TITLES[kind]
+    lines=[f'> {period["label"]} · {start:%d.%m %H:%M} — {end:%d.%m %H:%M} ({zone})',
+           '',subtitle,'']
+    if rows:
+        for place,row in enumerate(rows[:limit],1):
+            score=(top_duration(row['score']) if kind=='voice'
+                   else f'{fmt_int(row["score"])} {plural(row["score"],("сообщение","сообщения","сообщений"))}')
+            lines.append(f'> {place}. <@{row["user"]}> — {score}')
+    else:
+        lines.append('> За этот период данных нет.')
+    place=next((index for index,row in enumerate(rows,1) if row['user']==viewer_id),None)
+    if place:
+        row=rows[place-1]
+        if kind=='voice':
+            position=f'> #{place} · {top_duration(row["score"])}'
+            if row.get('group_seconds') or row.get('solo_seconds'):
+                position+=(f'\n> группа {compact_duration(row["group_seconds"])} · '
+                           f'одиночное {compact_duration(row["solo_seconds"])}')
+        else:
+            position=(f'> #{place} · {fmt_int(row["score"])} '
+                      f'{plural(row["score"],("сообщение","сообщения","сообщений"))}')
+    else:
+        position='> Вы не входите в рейтинг за этот период.'
+    card=discord.Embed(title=title,description='\n'.join(lines),colour=PURPLE)
+    icon=getattr(guild,'icon',None) if guild else None
+    if icon: card.set_thumbnail(url=icon.url)
+    card.add_field(name='Ваша позиция',value=position,inline=False)
+    awards=TOP_AWARDS[period['type']][kind]
+    server=getattr(guild,'name','') if guild else ''
+    card.set_footer(text=((f'{server} · ' if server else '')+
+                          f'Награды: 1 место — +{awards[0]} · 2 место — +{awards[1]} · '
+                          f'До конца: {remaining_text(period["end"]-now.timestamp())} · '
+                          f'Сегодня, в {now:%H:%M}'))
+    return card
 def journal_value(value):
     if value is None: return '—'
     if isinstance(value,bool): return 'да' if value else 'нет'
@@ -848,7 +890,16 @@ class Act(app_commands.Group):
               f'Коэффициенты: {coefficients_text(i.client.service,i.guild_id,p["kind"])}')
         await answer(i,text)
     @app_commands.command(name='top',description='Рейтинг активности за неделю или месяц')
-    @app_commands.describe(period='week — неделя, month — месяц',category='all — оба рейтинга, text или voice',limit='5, 10 или 20 участников')
+    @app_commands.describe(period='Период рейтинга',category='Категория активности',limit='Сколько участников показать')
+    @app_commands.choices(
+        period=[app_commands.Choice(name='Неделя',value='week'),
+                app_commands.Choice(name='Месяц',value='month')],
+        category=[app_commands.Choice(name='Голосовой чат',value='voice'),
+                  app_commands.Choice(name='Общий письменный чат',value='text'),
+                  app_commands.Choice(name='Оба',value='all')],
+        limit=[app_commands.Choice(name='Топ-5',value=5),
+               app_commands.Choice(name='Топ-10',value=10),
+               app_commands.Choice(name='Топ-20',value=20)])
     async def top(self,i:discord.Interaction,period:str='week',category:str='all',limit:int=10):
         period=(period or 'week').strip().lower(); category=(category or 'all').strip().lower()
         if period not in ('week','month'): return await answer(i,'Период: `week` или `month`.')
@@ -864,44 +915,12 @@ class Act(app_commands.Group):
         info=data['period']; zone=svc.tz(i.guild_id)
         start=datetime.fromtimestamp(info['start'],timezone.utc).astimezone(zone)
         end=datetime.fromtimestamp(info['end']-1,timezone.utc).astimezone(zone)
-        period_name='неделя' if period=='week' else 'месяц'
-        lines=[f'**Рейтинг активности · {period_name}**',
-               f'> {info["label"]} · {start:%d.%m %H:%M} — {end:%d.%m %H:%M} ({zone})']
-        if category in ('text','voice'):
-            awards=TOP_AWARDS[period][category]
-            award_text=f'1 место — +{awards[0]} · 2 место — +{awards[1]}'
-        else:
-            award_text=('1 место — +40 за текст и +40 за голос · 2 место — +20 и +20' if period=='week'
-                        else '1 место — +100 за текст и +100 за голос · 2 место — +50 и +50')
-        if category in ('all','text'):
-            lines.append('\n**Текст**')
-            rows=data['text'][:limit]
-            if rows:
-                for place,row in enumerate(rows,1):
-                    lines.append(f'> {place}. <@{row["user"]}> — {fmt_int(row["score"])} {plural(row["score"],("сообщение","сообщения","сообщений"))}')
-            else:
-                lines.append('> Зачтённых сообщений за период нет.')
-        if category in ('all','voice'):
-            lines.append('\n**Голос**')
-            rows=data['voice'][:limit]
-            if rows:
-                for place,row in enumerate(rows,1):
-                    lines.append(f'> {place}. <@{row["user"]}> — {compact_duration(row["score"])}')
-                    if row['group_seconds'] or row['solo_seconds']:
-                        lines.append(f'> групповое {compact_duration(row["group_seconds"])} · одиночное {compact_duration(row["solo_seconds"])}')
-            else:
-                lines.append('> Подтверждённого голосового времени за период нет.')
-        positions=[]
-        for key,label in (('text','тексте'),('voice','голосе')):
-            if category not in ('all',key): continue
-            place=next((index for index,row in enumerate(data[key],1) if row['user']==i.user.id),None)
-            positions.append(f'{place} место в {label}' if place else f'нет в {label}')
-        lines.append('\n**Ваша позиция:** '+(' · '.join(positions) if positions else 'категория не выбрана'))
-        lines.append(f'**Награды:** {award_text}')
-        lines.append(f'**До завершения периода:** {remaining_text(info["end"]-time.time())}')
-        text='\n'.join(lines)
-        if len(text)>1900: text=text[:1897]+'…'
-        await answer(i,text)
+        now=datetime.now(timezone.utc).astimezone(zone)
+        kinds=[]
+        if category in ('all','voice'): kinds.append('voice')
+        if category in ('all','text'): kinds.append('text')
+        embeds=[top_embed(i.guild,kind,data[kind],info,limit,i.user.id,start,end,zone,now) for kind in kinds]
+        await i.followup.send(embeds=embeds,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name='info',description='Недельная статистика')
     async def info(self,i:discord.Interaction,member:discord.Member):
