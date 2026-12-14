@@ -19,6 +19,10 @@ class CardTests(unittest.TestCase):
   shown=display_rep(0,15000,'premium')
   self.assertEqual(reputation_colors(shown,15000)[0],(118,238,156))
   self.assertEqual(mood_for(shown,15000)[1],'delight')
+ def test_privilege_badge_sizes(self):
+  self.assertEqual(privilege_badge_size('vip'),(72,72))
+  self.assertEqual(privilege_badge_size('premium'),(64,78))
+  self.assertEqual(privilege_badge_size('support'),(72,72))
  def test_premium_and_support_badges_render(self):
   for kind in ('premium','support'):
    badge=privilege_badge(kind,0.25)

@@ -250,7 +250,7 @@ def emerald_asset(size):
 
 @functools.lru_cache(maxsize=8)
 def money_face_asset(size):
-    """Анимированный смайлик «деньги» для Premium (assets/money_face.png)."""
+    """Смайлик «деньги» для центра карточки Premium (assets/money_face.png)."""
     path = os.path.join(HERE, "assets", "money_face.png")
     try:
         image = Image.open(path).convert("RGBA")
@@ -427,7 +427,7 @@ def privilege_color(kind):
     return PRIVILEGE_STYLE.get(kind, {"text": (255, 255, 255)})["text"]
 
 
-BADGE_SIZE = {"vip": (72, 72), "premium": (64, 64), "support": (58, 58)}
+BADGE_SIZE = {"vip": (72, 72), "premium": (64, 78), "support": (72, 72)}
 
 
 def privilege_badge_size(kind):
@@ -450,7 +450,7 @@ def privilege_badge_position(kind):
 
 
 def privilege_badge(kind, phase=0.0):
-    """Живые знаки привилегий: 3D-корона VIP, смайлик Premium и 3D-щит Support."""
+    """Живые знаки привилегий: 3D-корона VIP, изумруд Premium и 3D-щит Support."""
     icon_w, icon_h = privilege_badge_size(kind)
     pulse = 0.5 + 0.5 * math.sin(phase * math.tau)
     canvas = Image.new("RGBA", (icon_w, icon_h), (0, 0, 0, 0))
@@ -467,17 +467,17 @@ def privilege_badge(kind, phase=0.0):
 
     if kind == "premium":
         halo = Image.new("RGBA", (icon_w, icon_h), (0, 0, 0, 0))
-        ImageDraw.Draw(halo).ellipse((5, 6, icon_w - 5, icon_h - 6),
+        ImageDraw.Draw(halo).ellipse((5, 7, icon_w - 5, icon_h - 7),
                                      fill=(36, 220, 150, int(30 + 36 * pulse)))
         canvas.alpha_composite(halo.filter(ImageFilter.GaussianBlur(8)))
-        face = money_face_asset((58, 58))
-        scale = 1.0 + 0.04 * math.sin(phase * math.tau)
-        face = face.resize((max(1, int(face.width * scale)),
-                            max(1, int(face.height * scale))),
-                           Image.Resampling.LANCZOS)
+        emerald = emerald_asset((50, 62))
+        scale = 1.0 + 0.035 * math.sin(phase * math.tau)
+        emerald = emerald.resize((max(1, int(emerald.width * scale)),
+                                  max(1, int(emerald.height * scale))),
+                                 Image.Resampling.LANCZOS)
         float_y = int(round(2 * math.sin(phase * math.tau)))
-        canvas.alpha_composite(face, ((icon_w - face.width) // 2,
-                                      (icon_h - face.height) // 2 + float_y))
+        canvas.alpha_composite(emerald, ((icon_w - emerald.width) // 2,
+                                         (icon_h - emerald.height) // 2 + float_y))
         return canvas
 
     # Support — 3D-щит из Blockbench-модели (кадры запечены в shield_frames.png).
@@ -662,13 +662,25 @@ def render(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privilege=
             glow(pulse, (150, 218), 92, (255, 45, 45), int(20 + 20 * math.sin(phase * math.tau)))
             frame.alpha_composite(pulse)
 
-        face = emoji("frozen" if frozen else mood[1], phase)
-        dx = dy = 0
-        if mood[1] == "rage" and not frozen:
-            dx, dy = (-4, 1, 4, -1)[i % 4], (1, -2)[i % 2]
-        elif mood[1] == "happy" and not frozen:
-            dy = -int(7 * abs(math.sin(phase * 2 * math.pi)))
-        frame.alpha_composite(face, (center[0] - 60 + dx, center[1] - 60 + dy))
+        if privilege == "premium" and not frozen:
+            # Смайлик «деньги» занимает место настроения в центре карточки.
+            face = money_face_asset((120, 120))
+            scale = 1.0 + 0.035 * math.sin(phase * math.tau)
+            if scale != 1.0:
+                face = face.resize((max(1, int(face.width * scale)),
+                                    max(1, int(face.height * scale))),
+                                   Image.Resampling.LANCZOS)
+            dy = int(round(2 * math.sin(phase * math.tau)))
+            frame.alpha_composite(face, (center[0] - face.width // 2,
+                                         center[1] - face.height // 2 + dy))
+        else:
+            face = emoji("frozen" if frozen else mood[1], phase)
+            dx = dy = 0
+            if mood[1] == "rage" and not frozen:
+                dx, dy = (-4, 1, 4, -1)[i % 4], (1, -2)[i % 2]
+            elif mood[1] == "happy" and not frozen:
+                dy = -int(7 * abs(math.sin(phase * 2 * math.pi)))
+            frame.alpha_composite(face, (center[0] - 60 + dx, center[1] - 60 + dy))
         frames.append(frame)
 
     # общая палитра на все кадры, чтобы фон не мерцал
@@ -690,9 +702,13 @@ def render_png(name, rep, thresholds, avatar_bytes=None, maximum=MAX_REP, privil
     draw_3d(frame, server_tile())
     if privilege:
         frame.alpha_composite(privilege_badge(privilege, 0), privilege_badge_position(privilege))
-    face = emoji('frozen' if frozen else mood[1], 0)
     center = ((BAR[0] + BAR[2]) // 2, BAR[1] - 75)
-    frame.alpha_composite(face, (center[0] - 60, center[1] - 60))
+    if privilege == "premium" and not frozen:
+        face = money_face_asset((120, 120))
+        frame.alpha_composite(face, (center[0] - 60, center[1] - 60))
+    else:
+        face = emoji('frozen' if frozen else mood[1], 0)
+        frame.alpha_composite(face, (center[0] - 60, center[1] - 60))
     buf = io.BytesIO()
     frame.save(buf, 'PNG')
     buf.seek(0)

@@ -428,7 +428,7 @@ activity_top:monthly:text:second
 | Привилегия | Знак | Особенности |
 |---|---|---|
 | VIP | 3D-корона из `assets/vip_crown.bbmodel` | медленный поворот, белые камни, золотой обод |
-| Premium | анимированный смайлик «деньги» из `assets/money_face.png` | зелёное свечение, лёгкое покачивание |
+| Premium | анимированный изумруд из `assets/emerald.png` в плашке и смайлик «деньги» из `assets/money_face.png` по центру | зелёное свечение, лёгкое покачивание |
 | Support | 3D-щит из `assets/shield.bbmodel` (кадры `assets/shield_frames.png`) | объёмный поворот, фиолетово-золотая палитра |
 
 ### 13.3. Premium
