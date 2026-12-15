@@ -10,7 +10,7 @@ from service import Service
 from voice import VoiceEngine, State
 from legacy_voice import ExistingDBLedger
 from backup import backup_database
-from v3_ui import V3Cog, send_report, command_channel_check, CommandChannelRestricted
+from v3_ui import V3Cog, send_report, command_channel_check, CommandChannelRestricted, TicketActionsView
 
 BASE=Path(__file__).resolve().parent
 load_dotenv(BASE/'.env')
@@ -34,6 +34,10 @@ class ActiveBot(commands.Bot):
         with self.db.con: self.db.con.execute("UPDATE v3_voice_sessions SET record_seconds=MAX(record_seconds,current_seconds),current_seconds=0,connected=0 WHERE connected=1")
     async def setup_hook(self):
         await self.add_cog(V3Cog(self))
+        # Кнопки уже отправленных карточек тикетов продолжают работать после перезапуска.
+        for ticket_id in self.service.open_ticket_ids():
+            try: self.add_view(TicketActionsView(ticket_id))
+            except Exception: log.exception('Не удалось восстановить кнопки тикета %s',ticket_id)
         self.tree.on_error=self.on_app_command_error
         self.tree.interaction_check=command_channel_check
         try:

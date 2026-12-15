@@ -8,6 +8,7 @@ from service import (PERMISSIONS, duration_seconds, MESSAGE_POINTS, DECAY_POINTS
                      privilege_label, TOP_AWARDS)
 from card import render, render_png
 from functools import lru_cache
+import topcard
 
 log = logging.getLogger('activebot.ui')
 
@@ -25,7 +26,8 @@ PURPLE=0x8f51dd
 WEEKDAYS=('Понедельник','Вторник','Среда','Четверг','Пятница','Суббота','Воскресенье')
 PERMISSION_LABELS={'give':'начисление','delete':'списание','reset':'сброс','freeze':'заморозка',
                    'report':'просмотр чужих отчётов','weekly':'недельная статистика',
-                   'privileges':'управление привилегиями','logs':'просмотр журнала'}
+                   'privileges':'управление привилегиями','logs':'просмотр журнала',
+                   'tickets':'обработка тикетов'}
 KIND_LABELS={
     'reputation':'Репутация','message':'Сообщение','inactivity':'Списание за неактивность',
     'voice':'Голосовая активность','freeze':'Заморозка',
@@ -153,48 +155,25 @@ def plural(value, forms):
     if value%10==1 and value%100!=11: form=forms[0]
     elif 2<=value%10<=4 and not 12<=value%100<=14: form=forms[1]
     return form
-TOP_CATEGORY_TITLES={
-    'voice':('🔊 Топ · Голосовой чат','Пользователи, которые больше всех сидели в голосовых каналах.'),
-    'text':('💬 Топ · Общий письменный чат','Пользователи, которые больше всех писали в текстовых каналах.'),
-}
-def top_duration(seconds):
-    seconds=max(0,int(seconds or 0)); hours,rest=divmod(seconds,3600); minutes=rest//60
-    return f'{hours} ч {minutes:02d} мин' if hours else f'{minutes} мин'
-def top_embed(guild,kind,rows,period,limit,viewer_id,start,end,zone,now):
-    title,subtitle=TOP_CATEGORY_TITLES[kind]
-    lines=[f'> {period["label"]} · {start:%d.%m %H:%M} — {end:%d.%m %H:%M} ({zone})',
-           '',subtitle,'']
-    if rows:
-        for place,row in enumerate(rows[:limit],1):
-            score=(top_duration(row['score']) if kind=='voice'
-                   else f'{fmt_int(row["score"])} {plural(row["score"],("сообщение","сообщения","сообщений"))}')
-            lines.append(f'> {place}. <@{row["user"]}> — {score}')
-    else:
-        lines.append('> За этот период данных нет.')
-    place=next((index for index,row in enumerate(rows,1) if row['user']==viewer_id),None)
-    if place:
-        row=rows[place-1]
-        if kind=='voice':
-            position=f'> #{place} · {top_duration(row["score"])}'
-            if row.get('group_seconds') or row.get('solo_seconds'):
-                position+=(f'\n> группа {compact_duration(row["group_seconds"])} · '
-                           f'одиночное {compact_duration(row["solo_seconds"])}')
-        else:
-            position=(f'> #{place} · {fmt_int(row["score"])} '
-                      f'{plural(row["score"],("сообщение","сообщения","сообщений"))}')
-    else:
-        position='> Вы не входите в рейтинг за этот период.'
-    card=discord.Embed(title=title,description='\n'.join(lines),colour=PURPLE)
-    icon=getattr(guild,'icon',None) if guild else None
-    if icon: card.set_thumbnail(url=icon.url)
-    card.add_field(name='Ваша позиция',value=position,inline=False)
-    awards=TOP_AWARDS[period['type']][kind]
-    server=getattr(guild,'name','') if guild else ''
-    card.set_footer(text=((f'{server} · ' if server else '')+
-                          f'Награды: 1 место — +{awards[0]} · 2 место — +{awards[1]} · '
-                          f'До конца: {remaining_text(period["end"]-now.timestamp())} · '
-                          f'Сегодня, в {now:%H:%M}'))
-    return card
+AVATAR_CACHE={}
+async def asset_bytes(asset,size=128):
+    """Скачивает аватар Discord CDN с кэшем по URL; при ошибке возвращает None."""
+    if asset is None: return None
+    try:
+        replaced=asset.replace(size=size,static_format='png')
+    except Exception:
+        replaced=asset
+    url=getattr(replaced,'url',None)
+    if url and url in AVATAR_CACHE: return AVATAR_CACHE[url]
+    if not hasattr(replaced,'read'): return None
+    try: data=await replaced.read()
+    except Exception:
+        log.debug('Не удалось загрузить аватар %s',url,exc_info=True)
+        return None
+    if url:
+        if len(AVATAR_CACHE)>=512: AVATAR_CACHE.pop(next(iter(AVATAR_CACHE)))
+        AVATAR_CACHE[url]=data
+    return data
 def journal_value(value):
     if value is None: return '—'
     if isinstance(value,bool): return 'да' if value else 'нет'
@@ -236,6 +215,513 @@ class InputModal(discord.ui.Modal):
             result=f'Ошибка: {ex}'
         if not i.response.is_done(): await i.response.send_message(result or 'Готово.',ephemeral=True)
         elif result: await i.followup.send(result,ephemeral=True)
+
+TICKET_TEXT_LIMIT=2000
+TICKET_TYPE_LABEL='Баг / Вопрос'
+TICKET_ANSWER='answer'
+TICKET_REJECT='reject'
+TICKET_STATUS_LABELS={'new':'Создан','pending':'Ожидает рассмотрения','in_progress':'В обработке',
+                      'answered':'Отвечен','rejected':'Отклонён'}
+
+def ticket_number(ticket_id): return f'#T-{int(ticket_id):06d}'
+
+def interaction_guild(i):
+    guild=getattr(i,'guild',None)
+    if guild is None:
+        getter=getattr(getattr(i,'client',None),'get_guild',None)
+        if callable(getter):
+            try: guild=getter(getattr(i,'guild_id',None))
+            except Exception: guild=None
+    return guild
+
+def interaction_guild_id(i, guild=None):
+    value=getattr(i,'guild_id',None)
+    if value is not None: return value
+    guild=guild if guild is not None else interaction_guild(i)
+    return getattr(guild,'id',None)
+
+def safe_inline(value,limit=100):
+    """Однострочный пользовательский текст без ломающей разметку обратной кавычки."""
+    text=' '.join(str(value or '').split())[:limit].replace('`','\u02cb')
+    escape=getattr(getattr(discord,'utils',None),'escape_markdown',None)
+    if callable(escape):
+        try: text=escape(text)
+        except Exception: pass
+    return text
+
+def ticket_text_block(text):
+    value=str(text or '').replace('\r\n','\n').replace('\r','\n')
+    value=value.replace('```','``\u200b`')
+    return '```\n'+value+'\n```'
+
+def ticket_chunks(text,limit=1000):
+    value=str(text or '')
+    if len(value)<=limit: return [value]
+    return [value[index:index+limit] for index in range(0,len(value),limit)]
+
+def ticket_time(service,guild,ts):
+    try:
+        zone=service.tz(getattr(guild,'id',guild))
+        return datetime.fromtimestamp(float(ts),timezone.utc).astimezone(zone).strftime('%d.%m.%Y, %H:%M')
+    except Exception:
+        try: return datetime.fromtimestamp(float(ts),timezone.utc).strftime('%d.%m.%Y, %H:%M UTC')
+        except Exception: return '—'
+
+def ticket_user_line(ticket):
+    display=safe_inline(ticket.get('display_name') or ticket.get('username')
+                        or f'Участник {ticket.get("user","")}',80) or 'Участник'
+    username=str(ticket.get('username') or '').strip().lstrip('@')
+    line=f'{display} (@{safe_inline(username,50)})' if username else display
+    return f'{line}\nID: `{ticket.get("user")}`'
+
+def ticket_registered_text(ticket_id):
+    return ('**Ваше обращение успешно зарегистрировано**\n'
+            f'> Номер тикета: **{ticket_number(ticket_id)}**\n'
+            '> Команда поддержки рассмотрит его и отправит ответ в этот личный чат.\n\n'
+            'Спасибо, что помогаете нам становиться лучше!')
+
+def ticket_answer_text(ticket):
+    return ('**Администратор ответил на ваш тикет**\n'
+            f'> Тикет: **{ticket_number(ticket["id"])}**\n\n'
+            '**Ответ администратора:**\n'+ticket_text_block(ticket.get('response'))+'\n\n'
+            'Если у вас остались вопросы, вы можете создать новое обращение.')
+
+def ticket_reject_text(ticket):
+    return ('**По вашему обращению принято решение об отказе**\n'
+            f'> Тикет: **{ticket_number(ticket["id"])}**\n\n'
+            '**Причина отказа:**\n'+ticket_text_block(ticket.get('reason'))+'\n\n'
+            'Благодарим за обращение.')
+
+def ticket_is_staff(i):
+    """Серверная проверка права обрабатывать обращения."""
+    guild=interaction_guild(i)
+    if guild is None: return False
+    try:
+        if admin(i): return True
+        if allowed(i,'tickets'): return True
+    except Exception:
+        log.debug('Не удалось проверить делегированные права тикетов',exc_info=True)
+    user=getattr(i,'user',None); member=None
+    if isinstance(user,discord.Member): member=user
+    else:
+        getter=getattr(guild,'get_member',None)
+        if callable(getter):
+            try: member=getter(getattr(user,'id',None))
+            except Exception: member=None
+    permissions=getattr(member or user,'guild_permissions',None)
+    return bool(permissions and (getattr(permissions,'manage_messages',False)
+                                 or getattr(permissions,'moderate_members',False)
+                                 or getattr(permissions,'kick_members',False)
+                                 or getattr(permissions,'ban_members',False)))
+
+def ticket_card_embed(service,guild,ticket):
+    status=ticket.get('status') or 'new'
+    titles={'new':'✉️ НОВОЕ ОБРАЩЕНИЕ','pending':'✉️ НОВОЕ ОБРАЩЕНИЕ','in_progress':'✉️ ТИКЕТ В ОБРАБОТКЕ',
+            'answered':'✅ ОТВЕЧЕНО','rejected':'⛔ ОТКЛОНЕНО'}
+    colours={'new':0x8f51dd,'pending':0x8f51dd,'in_progress':0x5bc0eb,
+             'answered':0x35d07f,'rejected':0xed4245}
+    card=embed(titles.get(status,'✉️ НОВОЕ ОБРАЩЕНИЕ'),'',colours.get(status,PURPLE))
+    card.add_field(name='Номер тикета',value=f'**{ticket_number(ticket["id"])}**',inline=True)
+    card.add_field(name='Статус',value=TICKET_STATUS_LABELS.get(status,str(status)),inline=True)
+    card.add_field(name='Тип обращения',value=TICKET_TYPE_LABEL,inline=True)
+    card.add_field(name='Пользователь',value=ticket_user_line(ticket),inline=False)
+    card.add_field(name='Дата создания',value=ticket_time(service,guild,ticket.get('created')),inline=True)
+    if status in ('new','pending','in_progress'):
+        if ticket.get('notify_error'): delivery='Не доставлено: личные сообщения недоступны'
+        elif ticket.get('notified'): delivery='Доставлено'
+        else: delivery='Ожидает отправки'
+        card.add_field(name='Уведомление о регистрации',value=delivery,inline=True)
+    for index,chunk in enumerate(ticket_chunks(ticket.get('text'))):
+        card.add_field(name='Обращение' if index==0 else 'Обращение (продолжение)',
+                       value=ticket_text_block(chunk),inline=False)
+    if status=='answered':
+        for index,chunk in enumerate(ticket_chunks(ticket.get('response'))):
+            card.add_field(name='Ответ администратора' if index==0 else 'Ответ администратора (продолжение)',
+                           value=ticket_text_block(chunk),inline=False)
+    elif status=='rejected':
+        for index,chunk in enumerate(ticket_chunks(ticket.get('reason'))):
+            card.add_field(name='Причина отказа' if index==0 else 'Причина отказа (продолжение)',
+                           value=ticket_text_block(chunk),inline=False)
+    if status in ('answered','rejected'):
+        admin=safe_inline(ticket.get('admin_name') or f'ID {ticket.get("admin") or "—"}',80) or '—'
+        card.add_field(name='Администратор',value=admin,inline=True)
+        card.add_field(name='Дата обработки',value=ticket_time(service,guild,ticket.get('updated') or ticket.get('created')),inline=True)
+        if ticket.get('delivered'): delivery='Доставлено'
+        else:
+            delivery='Не доставлено'
+            if ticket.get('delivery_error'): delivery+=': '+str(ticket['delivery_error'])
+        card.add_field(name='Доставка ответа' if status=='answered' else 'Доставка решения',
+                       value=str(delivery)[:1024],inline=False)
+    card.set_footer(text=f'Тикет {ticket_number(ticket["id"])} · {TICKET_TYPE_LABEL}')
+    return card
+
+def parse_channel_id(value):
+    raw=str(value or '').strip().strip('<>#')
+    if not raw or not raw.isdigit(): return None
+    cid=int(raw)
+    return cid if cid>0 else None
+
+def configured_ticket_channel_id(service,guild):
+    raw=str(service.config(guild,'ticket_channel','0') or '0').strip()
+    return parse_channel_id(raw)
+
+def find_guild_channel(guild,cid):
+    if guild is None or not cid: return None
+    getter=getattr(guild,'get_channel',None)
+    if callable(getter):
+        try:
+            channel=getter(cid)
+            if channel is not None: return channel
+        except Exception: pass
+    for attr in ('text_channels','channels'):
+        for channel in getattr(guild,attr,[]) or []:
+            if getattr(channel,'id',None)==cid: return channel
+    return None
+
+def is_text_channel(guild,channel):
+    if channel is None: return False
+    ids={getattr(c,'id',None) for c in getattr(guild,'text_channels',[]) or []} if guild is not None else set()
+    if ids: return getattr(channel,'id',None) in ids
+    return True
+
+def ticket_channel_problem(guild,channel):
+    if channel is None: return 'канал не найден или недоступен боту'
+    if not is_text_channel(guild,channel): return 'канал не является текстовым'
+    me=getattr(guild,'me',None) if guild is not None else None
+    check=getattr(channel,'permissions_for',None)
+    if callable(check) and me is not None:
+        try: perms=check(me)
+        except Exception: perms=None
+        if perms is not None:
+            missing=[]
+            for attr,label in (('view_channel','просмотр канала'),('send_messages','отправка сообщений'),
+                               ('embed_links','вложение карточек')):
+                if not getattr(perms,attr,False): missing.append(label)
+            if missing: return 'у бота нет прав: '+', '.join(missing)
+    return ''
+
+async def ticket_modal_reply(i,text):
+    try:
+        if i.response.is_done(): await i.followup.send(text,ephemeral=True)
+        else: await i.response.send_message(text,ephemeral=True)
+    except discord.HTTPException:
+        log.warning('Не удалось ответить на взаимодействие тикета',exc_info=True)
+
+async def deliver_ticket_message(client,ticket,text,fallback_user=None):
+    target=None; getter=getattr(client,'get_user',None)
+    if callable(getter):
+        try: target=getter(ticket['user'])
+        except Exception: target=None
+    target=target or fallback_user
+    if target is None:
+        fetcher=getattr(client,'fetch_user',None)
+        if callable(fetcher):
+            try: target=await fetcher(ticket['user'])
+            except Exception: target=None
+    if target is None: return False,'Пользователь не найден.'
+    send=getattr(target,'send',None)
+    if not callable(send): return False,'Личные сообщения недоступны.'
+    try:
+        await send(text,allowed_mentions=discord.AllowedMentions.none())
+        return True,''
+    except discord.Forbidden: return False,'Личные сообщения пользователя закрыты.'
+    except discord.NotFound: return False,'Пользователь не найден.'
+    except discord.HTTPException as error:
+        log.warning('Ошибка доставки личного сообщения по тикету %s: %s',ticket.get('id'),type(error).__name__)
+        return False,'Ошибка Discord API при отправке личного сообщения.'
+    except Exception:
+        log.exception('Не удалось доставить личное сообщение по тикету %s',ticket.get('id'))
+        return False,'Не удалось отправить личное сообщение.'
+
+async def edit_ticket_card(message,ticket,service,guild,view=None):
+    if message is None: return False
+    try:
+        await message.edit(embed=ticket_card_embed(service,guild,ticket),view=view,
+                           allowed_mentions=discord.AllowedMentions.none())
+        return True
+    except Exception:
+        log.warning('Не удалось обновить карточку тикета %s',ticket.get('id'),exc_info=True)
+        return False
+
+async def resolve_ticket_message(client,ticket):
+    channel_id=ticket.get('channel'); message_id=ticket.get('message')
+    if not channel_id or not message_id: return None
+    channel=None; getter=getattr(client,'get_channel',None)
+    if callable(getter):
+        try: channel=getter(int(channel_id))
+        except Exception: channel=None
+    if channel is None:
+        fetcher=getattr(client,'fetch_channel',None)
+        if callable(fetcher):
+            try: channel=await fetcher(int(channel_id))
+            except Exception: channel=None
+    if channel is None: return None
+    fetch_message=getattr(channel,'fetch_message',None)
+    if callable(fetch_message):
+        try: return await fetch_message(int(message_id))
+        except Exception: pass
+    partial=getattr(channel,'get_partial_message',None)
+    if callable(partial):
+        try: return partial(int(message_id))
+        except Exception: pass
+    return None
+
+async def submit_ticket(i,text):
+    value=str(text or '').strip()
+    guild=interaction_guild(i); client=getattr(i,'client',None)
+    service=getattr(client,'service',None)
+    if service is None or guild is None:
+        return await ticket_modal_reply(i,'Не удалось определить сервер. Попробуйте ещё раз.')
+    gid=interaction_guild_id(i,guild)
+    if not value: return await ticket_modal_reply(i,'Опишите обращение текстом.')
+    if len(value)>TICKET_TEXT_LIMIT:
+        return await ticket_modal_reply(i,f'Текст обращения слишком длинный: сократите его до {TICKET_TEXT_LIMIT} символов.')
+    await i.response.defer(ephemeral=True,thinking=True)
+    user=i.user
+    username=str(getattr(user,'name',None) or '')
+    display=str(getattr(user,'display_name',None) or username or f'Участник {getattr(user,"id","")}')
+    try:
+        ticket=service.create_ticket(gid,user.id,username,display,value)
+    except Exception:
+        log.exception('Не удалось зарегистрировать тикет')
+        await i.followup.send('Не удалось зарегистрировать обращение. Попробуйте позже.',ephemeral=True)
+        return
+    channel_id=configured_ticket_channel_id(service,gid)
+    channel=find_guild_channel(guild,channel_id) if channel_id else None
+    if channel is None and channel_id:
+        getter=getattr(client,'get_channel',None)
+        if callable(getter):
+            try: channel=getter(channel_id)
+            except Exception: channel=None
+    reason=''
+    if not channel_id: reason='Канал поддержки не настроен или приём обращений отключён.'
+    elif channel is None: reason='Канал поддержки недоступен боту.'
+    if not reason:
+        problem=ticket_channel_problem(guild,channel)
+        if problem: reason='Канал поддержки недоступен: '+problem+'.'
+    message=None
+    if not reason:
+        try:
+            # В канале карточка сразу имеет статус «Ожидает рассмотрения».
+            preview=dict(ticket,status='pending')
+            message=await channel.send(embed=ticket_card_embed(service,guild,preview),
+                                       view=TicketActionsView(ticket['id']),
+                                       allowed_mentions=discord.AllowedMentions.none())
+        except discord.Forbidden:
+            reason='У бота нет прав на отправку сообщений в канал поддержки.'
+        except discord.HTTPException as error:
+            log.warning('Не удалось отправить тикет %s в канал: %s',ticket['id'],type(error).__name__)
+            reason='Не удалось отправить обращение в канал поддержки.'
+        except Exception:
+            log.exception('Не удалось отправить тикет %s в канал',ticket['id'])
+            reason='Не удалось отправить обращение в канал поддержки.'
+    if reason or message is None:
+        service.ticket_channel_failed(gid,ticket['id'],reason or 'Канал поддержки недоступен.')
+        log.warning('Тикет %s не доставлен в канал поддержки: %s',ticket['id'],reason)
+        await i.followup.send('Приём обращений временно недоступен: канал поддержки не настроен или недоступен. '
+                              'Обращение не отправлено — попробуйте позже.',ephemeral=True)
+        return
+    ticket=service.attach_ticket_message(gid,ticket['id'],getattr(channel,'id',channel_id) or channel_id,
+                                         int(getattr(message,'id',0) or 0))
+    ok,error=await deliver_ticket_message(client,ticket,ticket_registered_text(ticket['id']),fallback_user=user)
+    ticket=service.set_ticket_notified(gid,ticket['id'],ok,error)
+    await edit_ticket_card(message,ticket,service,guild,view=TicketActionsView(ticket['id']))
+    reply=f'Обращение зарегистрировано. Номер тикета: **{ticket_number(ticket["id"])}**.'
+    if not ok: reply+='\nНе удалось отправить подтверждение в личные сообщения — проверьте настройки приватности.'
+    await i.followup.send(reply,ephemeral=True)
+
+async def handle_ticket_decision(i,ticket_id,action,text,message=None):
+    guild=interaction_guild(i); client=getattr(i,'client',None); service=getattr(client,'service',None)
+    if service is None or guild is None: return await ticket_modal_reply(i,'Не удалось определить сервер.')
+    gid=interaction_guild_id(i,guild)
+    if not ticket_is_staff(i): return await ticket_modal_reply(i,'Недостаточно прав для обработки обращений.')
+    if action not in (TICKET_ANSWER,TICKET_REJECT): return await ticket_modal_reply(i,'Неизвестное действие с тикетом.')
+    value=str(text or '').strip()
+    if not value:
+        return await ticket_modal_reply(i,'Причина отказа обязательна.' if action==TICKET_REJECT else 'Текст ответа не может быть пустым.')
+    if len(value)>TICKET_TEXT_LIMIT:
+        return await ticket_modal_reply(i,f'Текст слишком длинный: сократите его до {TICKET_TEXT_LIMIT} символов.')
+    ticket=service.ticket(gid,ticket_id)
+    if not ticket: return await ticket_modal_reply(i,'Тикет не найден.')
+    if ticket.get('status')!='pending':
+        return await ticket_modal_reply(i,f'Тикет {ticket_number(ticket_id)} уже обработан или закрыт. Повторная обработка недоступна.')
+    await i.response.defer(ephemeral=True,thinking=True)
+    admin_name=str(getattr(i.user,'display_name',None) or getattr(i.user,'name',None) or getattr(i.user,'id','') or 'Администратор')
+    completed=service.complete_ticket(gid,ticket_id,i.user.id,admin_name,action,value)
+    ticket=service.ticket(gid,ticket_id)
+    if not completed:
+        if ticket:
+            if message is None: message=await resolve_ticket_message(client,ticket)
+            await edit_ticket_card(message,ticket,service,guild,view=None)
+        await i.followup.send(f'Тикет {ticket_number(ticket_id)} уже обработан другим администратором. Повторная обработка не выполнена.',ephemeral=True)
+        return
+    user_text=ticket_answer_text(ticket) if action==TICKET_ANSWER else ticket_reject_text(ticket)
+    ok,error=await deliver_ticket_message(client,ticket,user_text)
+    ticket=service.set_ticket_delivery(gid,ticket_id,ok,error,i.user.id)
+    if message is None: message=await resolve_ticket_message(client,ticket)
+    edited=await edit_ticket_card(message,ticket,service,guild,view=None)
+    number=ticket_number(ticket_id)
+    if action==TICKET_ANSWER:
+        head=f'Ответ по тикету {number} сохранён.'
+        reply=(head+' Пользователь получил уведомление в личные сообщения.' if ok else
+               head+f' Доставка ответа пользователю не удалась: {error} Статус «Отвечен», доставка не подтверждена.')
+    else:
+        head=f'Отказ по тикету {number} сохранён.'
+        reply=(head+' Причина отправлена пользователю в личные сообщения.' if ok else
+               head+f' Доставка причины пользователю не удалась: {error} Статус «Отклонён», доставка не подтверждена.')
+    if not edited: reply+='\nНе удалось обновить карточку в канале — проверьте права бота.'
+    await i.followup.send(reply,ephemeral=True)
+
+class TicketCreateModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title='Баги / Вопросы',timeout=900)
+        self.text_input=discord.ui.TextInput(label='Опишите обращение',
+            placeholder='Опишите обнаруженную ошибку или задайте вопрос одним сообщением…',
+            style=discord.TextStyle.paragraph,required=True,min_length=1,max_length=TICKET_TEXT_LIMIT)
+        self.add_item(self.text_input)
+    async def on_submit(self,i):
+        await submit_ticket(i,str(self.text_input.value or '').strip())
+
+class TicketDecisionModal(discord.ui.Modal):
+    def __init__(self,ticket_id,action,message=None):
+        self.ticket_id=int(ticket_id); self.action=action; self.message=message
+        title=(f'Ответ на тикет {ticket_number(ticket_id)}' if action==TICKET_ANSWER
+               else f'Отказ по тикету {ticket_number(ticket_id)}')
+        super().__init__(title=title[:45],timeout=900)
+        label='Текст ответа' if action==TICKET_ANSWER else 'Причина отказа'
+        placeholder=('Введите ответ, который получит пользователь' if action==TICKET_ANSWER
+                     else 'Укажите причину отказа — поле обязательно')
+        self.text_input=discord.ui.TextInput(label=label,placeholder=placeholder,
+            style=discord.TextStyle.paragraph,required=True,min_length=1,max_length=TICKET_TEXT_LIMIT)
+        self.add_item(self.text_input)
+    async def on_submit(self,i):
+        await handle_ticket_decision(i,self.ticket_id,self.action,
+                                     str(self.text_input.value or '').strip(),message=self.message)
+
+class TicketActionsView(discord.ui.View):
+    def __init__(self,ticket_id):
+        super().__init__(timeout=None); self.ticket_id=int(ticket_id)
+        answer=discord.ui.Button(label='Ответить',style=discord.ButtonStyle.success,
+                                 custom_id=f'ticket:answer:{self.ticket_id}',row=0)
+        reject=discord.ui.Button(label='Отказать',style=discord.ButtonStyle.danger,
+                                 custom_id=f'ticket:reject:{self.ticket_id}',row=0)
+        answer.callback=self.answer; reject.callback=self.reject
+        self.add_item(answer); self.add_item(reject)
+        self.answer_button=answer; self.reject_button=reject
+    async def interaction_check(self,i):
+        if ticket_is_staff(i): return True
+        try: await i.response.send_message('Недостаточно прав для обработки обращений.',ephemeral=True)
+        except discord.HTTPException: pass
+        return False
+    async def _open(self,i,action):
+        service=i.client.service; ticket=service.ticket(interaction_guild_id(i),self.ticket_id)
+        if not ticket:
+            return await i.response.send_message('Тикет не найден.',ephemeral=True)
+        if ticket.get('status')!='pending':
+            message=getattr(i,'message',None)
+            if message is None: message=await resolve_ticket_message(i.client,ticket)
+            await edit_ticket_card(message,ticket,service,interaction_guild(i),view=None)
+            return await i.response.send_message(
+                f'Тикет {ticket_number(self.ticket_id)} уже обработан или закрыт. Повторная обработка недоступна.',ephemeral=True)
+        await i.response.send_modal(TicketDecisionModal(self.ticket_id,action,message=getattr(i,'message',None)))
+    async def answer(self,i): await self._open(i,TICKET_ANSWER)
+    async def reject(self,i): await self._open(i,TICKET_REJECT)
+
+class ReportView(discord.ui.View):
+    def __init__(self): super().__init__(timeout=900)
+    @discord.ui.button(label='Баги / Вопросы',style=discord.ButtonStyle.secondary,row=0)
+    async def ticket(self,i,button):
+        guild=interaction_guild(i)
+        cid=configured_ticket_channel_id(i.client.service,i.guild_id) if guild is not None else None
+        if not cid:
+            try:
+                await i.response.send_message('Приём обращений временно недоступен: канал поддержки не настроен. Попробуйте позже.',ephemeral=True)
+            except discord.HTTPException: pass
+            return
+        await i.response.send_modal(TicketCreateModal())
+
+class TicketsView(discord.ui.View):
+    def __init__(self,owner,guild=None):
+        super().__init__(timeout=600); self.owner=owner; self.guild=guild; self.panel_message=None
+        options=[]
+        for channel in list(getattr(guild,'text_channels',[]) or [])[:25]:
+            cid=getattr(channel,'id',None)
+            if cid is None: continue
+            options.append(discord.SelectOption(label=str(getattr(channel,'name','') or cid)[:100],
+                                                value=str(cid),description=f'ID {cid}'[:100]))
+        self.channel_select=discord.ui.Select(row=0,placeholder='Выберите канал для тикетов',
+            options=options or [discord.SelectOption(label='Нет доступных текстовых каналов',value='0')],
+            disabled=not options,min_values=1,max_values=1)
+        self.channel_select.callback=self.channel_picked
+        self.add_item(self.channel_select)
+    async def interaction_check(self,i):
+        if i.user.id==self.owner and admin(i): return True
+        await i.response.send_message('Только для администратора сервера.',ephemeral=True); return False
+    def show(self,i):
+        guild=interaction_guild(i) or self.guild
+        svc=i.client.service; gid=interaction_guild_id(i,guild)
+        raw=str(svc.config(gid,'ticket_channel','0') or '0').strip()
+        cid=parse_channel_id(raw)
+        if not cid:
+            channel_text='Не настроен'
+            status='Приём обращений отключён. Кнопка «Баги / Вопросы» сообщает пользователям о временной недоступности.'
+            colour=0x8b8f9a
+        else:
+            channel=find_guild_channel(guild,cid)
+            if channel is None:
+                channel_text=f'<#{cid}> · не найден'
+                status='Канал недоступен боту. Выберите доступный текстовый канал.'
+                colour=0xe8b53c
+            else:
+                problem=ticket_channel_problem(guild,channel)
+                link=getattr(channel,'mention',None) or f'<#{cid}>'
+                channel_text=f'{link} · `{cid}`'
+                if problem: status=f'Канал недоступен: {problem}.'; colour=0xe8b53c
+                else: status='Канал доступен: бот может отправлять обращения и кнопки.'; colour=0x35d07f
+        card=embed('Tickets','Настройка канала для обращений «Баги / Вопросы».',colour)
+        card.add_field(name='Канал для тикетов',value=channel_text,inline=False)
+        card.add_field(name='Статус',value=status,inline=False)
+        return card
+    def change_channel(self,i,raw):
+        guild=interaction_guild(i) or self.guild
+        if guild is None: raise ValueError('Сервер недоступен.')
+        cid=parse_channel_id(raw)
+        if not cid: raise ValueError('Укажите числовой ID канала или выберите канал из списка.')
+        channel=find_guild_channel(guild,cid)
+        if channel is None: raise ValueError('Канал не найден на сервере.')
+        problem=ticket_channel_problem(guild,channel)
+        if problem: raise ValueError('Нельзя выбрать канал: '+problem+'.')
+        i.client.service.set_config(guild.id,'ticket_channel',str(cid),i.user.id,getattr(i,'channel_id',None))
+        self.guild=guild
+        return channel
+    def channel_label(self,channel):
+        cid=getattr(channel,'id',None)
+        return getattr(channel,'mention',None) or f'<#{cid}>'
+    async def channel_picked(self,i):
+        if not self.channel_select.values: return
+        try: self.change_channel(i,self.channel_select.values[0])
+        except ValueError as error:
+            return await i.response.send_message(str(error),ephemeral=True)
+        await i.response.edit_message(embed=self.show(i),view=self)
+    @discord.ui.button(label='Изменить канал',style=discord.ButtonStyle.primary,row=1)
+    async def change(self,i,button):
+        self.panel_message=getattr(i,'message',None); view=self
+        async def save(interaction,channel_id):
+            channel=view.change_channel(interaction,channel_id)
+            message=view.panel_message or getattr(interaction,'message',None)
+            if message is not None:
+                try: await message.edit(embed=view.show(interaction),view=view)
+                except Exception: log.warning('Не удалось обновить настройки тикетов',exc_info=True)
+            return f'Канал для тикетов изменён: {view.channel_label(channel)}.'
+        await i.response.send_modal(InputModal('Канал для тикетов',
+            [('ID канала','Например 123456789012345678 или <#123456789012345678>',True)],
+            save,owner=True))
+    @discord.ui.button(label='Отключить приём тикетов',style=discord.ButtonStyle.danger,row=1)
+    async def disable(self,i,button):
+        i.client.service.set_config(interaction_guild_id(i) or i.guild_id,'ticket_channel','0',i.user.id,getattr(i,'channel_id',None))
+        await i.response.edit_message(embed=self.show(i),view=self)
+    @discord.ui.button(label='Назад',style=discord.ButtonStyle.secondary,row=1)
+    async def back(self,i,button): await i.response.edit_message(embed=panel_embed(i.user),view=AdminPanel())
 
 class LogsView(discord.ui.View):
     def __init__(self,owner):
@@ -410,7 +896,7 @@ class AdminsView(discord.ui.View):
             if not selected: raise ValueError('Укажите полномочия: '+', '.join(sorted(PERMISSIONS)))
             for permission in sorted(selected): i.client.service.grant(i.guild_id,uid,permission,i.user.id,True,getattr(i,'channel_id',None))
             return f"{member.mention} — выданы полномочия: {', '.join(PERMISSION_LABELS[p] for p in sorted(selected))}."
-        await i.response.send_modal(InputModal('Выдать полномочия',[('Discord ID','ID участника',True),('Полномочия через запятую','give, delete, reset, freeze, report, weekly, privileges, logs',True)],save,owner=True))
+        await i.response.send_modal(InputModal('Выдать полномочия',[('Discord ID','ID участника',True),('Полномочия через запятую','give, delete, reset, freeze, report, weekly, privileges, logs, tickets',True)],save,owner=True))
     @discord.ui.button(label='Снять',style=discord.ButtonStyle.danger,row=0)
     async def remove(self,i,button):
         async def save(i,user,perms):
@@ -448,7 +934,8 @@ class GrantsView(AdminsView):
 class RoleAdminsView(discord.ui.View):
     """Делегирование полномочий роли: выбор роли и кнопки-переключатели."""
     BUTTONS=[('give','Начисление'),('delete','Списание'),('reset','Сброс'),('freeze','Заморозка'),
-             ('report','Отчёты'),('weekly','Неделя'),('privileges','Привилегии'),('logs','Журнал')]
+             ('report','Отчёты'),('weekly','Неделя'),('privileges','Привилегии'),('logs','Журнал'),
+             ('tickets','Тикеты')]
     HELP={'give':'`/act give` — начислять репутацию',
           'delete':'`/act delete` — списывать репутацию',
           'reset':'`/act reset` — возвращать базовые очки',
@@ -456,7 +943,8 @@ class RoleAdminsView(discord.ui.View):
           'report':'`/actived` — смотреть чужие отчёты',
           'weekly':'`/act info` — недельная статистика',
           'privileges':'`/act vip/premium/support` — управлять привилегиями',
-          'logs':'`/act logs` — просматривать журнал'}
+          'logs':'`/act logs` — просматривать журнал',
+          'tickets':'`Tickets` — обрабатывать обращения «Баги / Вопросы»'}
     def __init__(self,owner,guild,client):
         super().__init__(timeout=600); self.owner=owner; self.guild=guild; self.client=client; self.role_id=None
         options=[]
@@ -471,7 +959,7 @@ class RoleAdminsView(discord.ui.View):
         self.select.callback=self.choose
         self.add_item(self.select)
         for index,(permission,label) in enumerate(self.BUTTONS):
-            button=discord.ui.Button(label=label,style=discord.ButtonStyle.secondary,row=1+index//4)
+            button=discord.ui.Button(label=label,style=discord.ButtonStyle.secondary,row=1+index//5)
             button.permission=permission
             button.callback=self.make_toggle(permission)
             self.add_item(button)
@@ -797,6 +1285,137 @@ class AdminPanel(discord.ui.View):
     @discord.ui.button(label='Настройки',style=discord.ButtonStyle.secondary,row=1)
     async def settings(self,i,button):
         await i.response.edit_message(embed=embed('Настройки активности','Параметры репутации, голоса и антифарма.'),view=SettingsView(i.user.id))
+    @discord.ui.button(label='Tickets',style=discord.ButtonStyle.primary,row=2)
+    async def tickets(self,i,button):
+        view=TicketsView(i.user.id,getattr(i,'guild',None))
+        await i.response.edit_message(embed=view.show(i),view=view)
+
+class TopView(discord.ui.View):
+    """Живые кнопки панели /act top; состояние своё у каждого вызова."""
+    def __init__(self,owner_id,guild,period='week',category='voice',limit=10):
+        super().__init__(timeout=900)
+        self.owner_id=owner_id; self.guild=guild
+        self.period=period; self.category=category; self.limit=limit
+        self.message=None
+        self._build(); self.sync()
+    def _build(self):
+        def button(label,row,callback,style=discord.ButtonStyle.secondary):
+            item=discord.ui.Button(label=label,style=style,row=row)
+            item.callback=callback; self.add_item(item); return item
+        self.voice=button('🎙 Голос',0,self._voice)
+        self.text=button('💬 Текст',0,self._text)
+        self.week=button('Неделя',1,self._week)
+        self.month=button('Месяц',1,self._month)
+        self.top10=button('ТОП-10',2,self._top10)
+        self.top25=button('ТОП-25',2,self._top25)
+        self.top50=button('ТОП-50',2,self._top50)
+        self.refresh=button('Обновить',3,self._refresh,style=discord.ButtonStyle.success)
+    def sync(self):
+        primary,secondary=discord.ButtonStyle.primary,discord.ButtonStyle.secondary
+        self.voice.style=primary if self.category=='voice' else secondary
+        self.text.style=primary if self.category=='text' else secondary
+        self.week.style=primary if self.period=='week' else secondary
+        self.month.style=primary if self.period=='month' else secondary
+        self.top10.style=primary if self.limit==10 else secondary
+        self.top25.style=primary if self.limit==25 else secondary
+        self.top50.style=primary if self.limit==50 else secondary
+        self.refresh.style=discord.ButtonStyle.success
+    async def interaction_check(self,it):
+        if it.user.id==self.owner_id: return True
+        try:
+            await it.response.send_message('Эта панель открыта другим участником. Вызовите `/act top` заново.',ephemeral=True)
+        except discord.HTTPException: pass
+        return False
+    async def on_timeout(self):
+        for child in self.children: child.disabled=True
+        if self.message is not None:
+            try: await self.message.edit(view=self)
+            except Exception: pass
+    async def _apply(self,it,period=None,category=None,limit=None):
+        if period is not None: self.period=period
+        if category is not None: self.category=category
+        if limit is not None: self.limit=limit
+        self.sync()
+        try:
+            await it.response.defer()
+        except discord.HTTPException:
+            pass
+        embed,file=await build_top_panel(it,self)
+        await it.edit_original_response(embed=embed,view=self,attachments=[file])
+    async def _voice(self,it): await self._apply(it,category='voice')
+    async def _text(self,it): await self._apply(it,category='text')
+    async def _week(self,it): await self._apply(it,period='week')
+    async def _month(self,it): await self._apply(it,period='month')
+    async def _top10(self,it): await self._apply(it,limit=10)
+    async def _top25(self,it): await self._apply(it,limit=25)
+    async def _top50(self,it): await self._apply(it,limit=50)
+    async def _refresh(self,it): await self._apply(it)
+
+
+async def build_top_panel(i,view):
+    """Собирает PNG-карточку и embed для текущего состояния панели."""
+    svc=i.client.service; guild=view.guild or getattr(i,'guild',None)
+    data=svc.top(i.guild_id,view.period,view.category)
+    raw=list(data.get(view.category,[]))
+    def member_of(uid):
+        if guild is None: return None
+        getter=getattr(guild,'get_member',None)
+        if callable(getter):
+            try: return getter(uid)
+            except Exception: return None
+        for member in getattr(guild,'members',[]) or []:
+            if getattr(member,'id',None)==uid: return member
+        return None
+    entries=[]; known_members=getattr(guild,'members',None) if guild is not None else None
+    for row in raw:
+        member=member_of(row['user'])
+        if member is not None and getattr(member,'bot',False): continue
+        if member is not None:
+            name=(getattr(member,'display_name',None) or getattr(member,'name',None)
+                  or f'Участник {row["user"]}')
+        elif known_members:
+            name='Пользователь покинул сервер'
+        else:
+            name=f'Участник {row["user"]}'
+        entries.append({'user':row['user'],'name':name,'score':row['score'],'member':member})
+    for place,entry in enumerate(entries,1): entry['place']=place
+
+    viewer_entry=next((entry for entry in entries if entry['user']==i.user.id),None)
+    viewer=None
+    if viewer_entry is not None:
+        viewer={'place':viewer_entry['place'],
+                'name':(getattr(i.user,'display_name',None) or viewer_entry['name']),
+                'score_text':topcard.score_text(view.category,viewer_entry['score'])}
+    top_entries=entries[:view.limit]
+    extra=[viewer_entry] if viewer_entry is not None and viewer_entry['place']>view.limit else []
+    async def avatar_for(entry):
+        member=entry['member']
+        if member is None and entry['user']==i.user.id: member=i.user
+        asset=getattr(member,'display_avatar',None) if member is not None else None
+        return await asset_bytes(asset,128)
+    icon_asset=getattr(guild,'icon',None) if guild is not None else None
+    fetched=await asyncio.gather(asset_bytes(icon_asset,128),*[avatar_for(entry) for entry in top_entries+extra],
+                                 return_exceptions=True)
+    clean=lambda value: None if isinstance(value,BaseException) else value
+    guild_icon=clean(fetched[0]); avatar_list=[clean(value) for value in fetched[1:]]
+    row_avatars={entry['user']:avatar for entry,avatar in zip(top_entries+extra,avatar_list)}
+    rows=[{'user':entry['user'],'name':entry['name'],'score':entry['score'],
+           'score_text':topcard.score_text(view.category,entry['score']),
+           'avatar':row_avatars.get(entry['user'])} for entry in top_entries]
+    info=data['period']; zone=svc.tz(i.guild_id)
+    start=datetime.fromtimestamp(info['start'],timezone.utc).astimezone(zone)
+    end=(datetime.fromtimestamp(info['end'],timezone.utc).astimezone(zone)-timedelta(days=1))
+    updated=datetime.now(timezone.utc).astimezone(zone)
+    awards=TOP_AWARDS[view.period][view.category]
+    content=await asyncio.to_thread(topcard.render_top_card,
+        guild_name=getattr(guild,'name','') or 'Discord',guild_icon=guild_icon,
+        category=view.category,period_type=view.period,period_label=info['label'],
+        start=start,end=end,zone=str(zone),rows=rows,viewer=viewer,limit=view.limit,
+        awards=awards,updated=updated,participants=len(entries))
+    card=discord.Embed(colour=0x5EE7F0 if view.category=='voice' else 0xB57CFF)
+    card.set_image(url='attachment://top.png')
+    return card,discord.File(io.BytesIO(content),'top.png')
+
 
 class Act(app_commands.Group):
     def __init__(self): super().__init__(name='act',description='Управление активностью',guild_only=True)
@@ -889,38 +1508,27 @@ class Act(app_commands.Group):
               f'Срок: {expires}\n'
               f'Коэффициенты: {coefficients_text(i.client.service,i.guild_id,p["kind"])}')
         await answer(i,text)
-    @app_commands.command(name='top',description='Рейтинг активности за неделю или месяц')
+    @app_commands.command(name='top',description='Рейтинг активности: голосовой и письменный чат')
     @app_commands.describe(period='Период рейтинга',category='Категория активности',limit='Сколько участников показать')
     @app_commands.choices(
         period=[app_commands.Choice(name='Неделя',value='week'),
                 app_commands.Choice(name='Месяц',value='month')],
         category=[app_commands.Choice(name='Голосовой чат',value='voice'),
-                  app_commands.Choice(name='Общий письменный чат',value='text'),
-                  app_commands.Choice(name='Оба',value='all')],
-        limit=[app_commands.Choice(name='Топ-5',value=5),
-               app_commands.Choice(name='Топ-10',value=10),
-               app_commands.Choice(name='Топ-20',value=20)])
-    async def top(self,i:discord.Interaction,period:str='week',category:str='all',limit:int=10):
-        period=(period or 'week').strip().lower(); category=(category or 'all').strip().lower()
+                  app_commands.Choice(name='Письменный чат',value='text')],
+        limit=[app_commands.Choice(name='ТОП-10',value=10),
+               app_commands.Choice(name='ТОП-25',value=25),
+               app_commands.Choice(name='ТОП-50',value=50)])
+    async def top(self,i:discord.Interaction,period:str='week',category:str='voice',limit:int=10):
+        period=(period or 'week').strip().lower(); category=(category or 'voice').strip().lower()
         if period not in ('week','month'): return await answer(i,'Период: `week` или `month`.')
-        if category not in ('all','text','voice'): return await answer(i,'Категория: `all`, `text` или `voice`.')
-        if limit not in (5,10,20): return await answer(i,'Лимит: 5, 10 или 20.')
+        if category not in ('text','voice'): return await answer(i,'Категория: `voice` или `text`.')
+        if limit not in (10,25,50): return await answer(i,'Лимит: `10`, `25` или `50`.')
         # На больших базах подсчёт рейтинга может занять больше трёх секунд.
         await i.response.defer(ephemeral=True)
-        svc=i.client.service; data=svc.top(i.guild_id,period,category)
-        valid={member.id for member in i.guild.members if not member.bot} if i.guild and i.guild.members else None
-        if valid is not None:
-            data['text']=[row for row in data['text'] if row['user'] in valid]
-            data['voice']=[row for row in data['voice'] if row['user'] in valid]
-        info=data['period']; zone=svc.tz(i.guild_id)
-        start=datetime.fromtimestamp(info['start'],timezone.utc).astimezone(zone)
-        end=datetime.fromtimestamp(info['end']-1,timezone.utc).astimezone(zone)
-        now=datetime.now(timezone.utc).astimezone(zone)
-        kinds=[]
-        if category in ('all','voice'): kinds.append('voice')
-        if category in ('all','text'): kinds.append('text')
-        embeds=[top_embed(i.guild,kind,data[kind],info,limit,i.user.id,start,end,zone,now) for kind in kinds]
-        await i.followup.send(embeds=embeds,ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+        view=TopView(i.user.id,getattr(i,'guild',None),period,category,limit)
+        card,file=await build_top_panel(i,view)
+        view.message=await i.followup.send(embed=card,file=file,view=view,ephemeral=True,
+                                           allowed_mentions=discord.AllowedMentions.none())
 
     @app_commands.command(name='info',description='Недельная статистика')
     async def info(self,i:discord.Interaction,member:discord.Member):
@@ -951,7 +1559,7 @@ class Act(app_commands.Group):
         name=i.client.service.config(i.guild_id,'report_command','active')
         groups=[
             ('РЕПУТАЦИЯ',[('give','`/act give @пользователь N` — начислить очки'),('delete','`/act delete @пользователь N` — списать очки'),('reset','`/act reset @пользователь` — вернуть базовые очки')]),
-            ('СТАТИСТИКА',[('weekly','`/act info @пользователь` — недельная статистика'),('report','`/actived @пользователь` — чужой отчёт'),(None,'`/act top [week/month] [all/text/voice] [5/10/20]` — рейтинг активности')]),
+            ('СТАТИСТИКА',[('weekly','`/act info @пользователь` — недельная статистика'),('report','`/actived @пользователь` — чужой отчёт'),(None,'`/act top [week/month] [voice/text] [10/25/50]` — рейтинг активности')]),
             ('ПРИВИЛЕГИИ',[('privileges','`/act vip @пользователь [срок]` — выдать VIP'),('privileges','`/act premium @пользователь [срок]` — выдать Premium'),('privileges','`/act support @пользователь [срок]` — выдать Support'),('privileges','`/act unprev @пользователь [причина]` — снять привилегию'),('privileges','`/act previnfo @пользователь` — информация о привилегии')]),
             ('УПРАВЛЕНИЕ',[('freeze','`/act freeze @пользователь [30m/2h/7d]` — заморозка'),('logs','`/act logs` — журнал активности')]),
         ]
@@ -988,9 +1596,10 @@ async def send_report(i,member):
             image=await asyncio.to_thread(render_png,member.display_name,row['rep'],thresholds,avatar,maximum,privilege,frozen,messages,record)
             file=discord.File(image,'activity.png')
         if member.id!=i.user.id:
-            await i.followup.send(content=f'Личная статистика · {member.mention}',file=file,ephemeral=True)
+            await i.followup.send(content=f'Личная статистика · {member.mention}',file=file,
+                                  view=ReportView(),ephemeral=True)
         else:
-            await i.followup.send(file=file,ephemeral=True)
+            await i.followup.send(file=file,view=ReportView(),ephemeral=True)
     except (discord.HTTPException, OSError) as e:
         log.exception('Не удалось отправить отчёт для %s',member.id)
         await i.followup.send(f"Репутация: {row['rep']}. Ошибка генерации отчёта: {e}",ephemeral=True)

@@ -13,7 +13,8 @@ class DiscordInterfaceTests(unittest.IsolatedAsyncioTestCase):
   self.bot.db.con.close();bot.BASE=self.oldbase;self.folder.cleanup()
  async def test_admin_and_command_tree(self):
   panel=v3_ui.AdminPanel()
-  self.assertEqual(len(panel.children),6)
+  self.assertEqual(len(panel.children),7)
+  self.assertEqual(panel.children[6].label,'Tickets')
   self.assertEqual(panel.children[0].label,'ADMINS')
   self.assertEqual(panel.children[0].style,discord.ButtonStyle.danger)
   self.assertEqual(panel.children[1].label,'ACTIVE COMMANDS')
@@ -71,49 +72,79 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
   group=v3_ui.Act();await group.delete.callback(group,self.interaction,self.target,100)
   self.assertEqual(self.bot.db.con.execute('SELECT COUNT(*) FROM users').fetchone()[0],0)
   self.response.send_message.assert_awaited_once()
- async def test_top_command_reports_empty_period(self):
+ def top_interaction(self,guild,user_id=77):
   from types import SimpleNamespace as Obj
   from unittest.mock import AsyncMock
   state={'done':False}
   async def deferred(**kwargs): state['done']=True
   response=Obj(defer=AsyncMock(side_effect=deferred),send_message=AsyncMock(),is_done=lambda:state['done'])
-  guild=Obj(id=123,name='Nexoria',members=[],icon=Obj(url='https://cdn.example/icon.png'))
-  interaction=Obj(guild=guild,guild_id=123,user=Obj(id=77),client=self.bot,response=response,
+  user=Obj(id=user_id,display_name='Viewer',bot=False)
+  interaction=Obj(guild=guild,guild_id=123,user=user,client=self.bot,response=response,
                   followup=Obj(send=AsyncMock()),channel_id=55)
-  group=v3_ui.Act();await group.top.callback(group,interaction,'week','all',10)
-  response.defer.assert_awaited_once()
-  kwargs=interaction.followup.send.await_args.kwargs; embeds=kwargs['embeds']
-  self.assertEqual([e.title for e in embeds],['🔊 Топ · Голосовой чат','💬 Топ · Общий письменный чат'])
-  self.assertTrue(all(e.colour.value==v3_ui.PURPLE for e in embeds))
-  self.assertTrue(all(e.thumbnail.url=='https://cdn.example/icon.png' for e in embeds))
-  self.assertIn('За этот период данных нет',embeds[0].description)
-  self.assertEqual(embeds[0].fields[0].name,'Ваша позиция')
-  self.assertIn('Nexoria',embeds[0].footer.text)
-  self.assertIn('Награды',embeds[0].footer.text)
+  return interaction
+ async def test_top_command_reports_empty_period(self):
+  from types import SimpleNamespace as Obj
+  guild=Obj(id=123,name='Nexoria',members=[],icon=None)
+  interaction=self.top_interaction(guild)
+  group=v3_ui.Act();await group.top.callback(group,interaction)
+  interaction.response.defer.assert_awaited_once()
+  kwargs=interaction.followup.send.await_args.kwargs
+  self.assertEqual(kwargs['embed'].colour.value,0x5EE7F0)
+  self.assertEqual(kwargs['embed'].image.url,'attachment://top.png')
+  self.assertEqual(kwargs['file'].filename,'top.png')
+  data=kwargs['file'].fp.read()
+  self.assertTrue(data.startswith(b'\x89PNG'))
+  from PIL import Image
+  import io
+  self.assertEqual(Image.open(io.BytesIO(data)).size,(1200,890))
+  view=kwargs['view']; self.assertIsInstance(view,v3_ui.TopView)
+  self.assertEqual(len(view.children),8)
+  self.assertEqual((view.period,view.category,view.limit),('week','voice',10))
+  self.assertEqual(next(c for c in view.children if c.label=='🎙 Голос').style,discord.ButtonStyle.primary)
+  self.assertEqual(next(c for c in view.children if c.label=='ТОП-10').style,discord.ButtonStyle.primary)
   self.assertTrue(kwargs['ephemeral'])
   self.assertIsInstance(kwargs['allowed_mentions'],discord.AllowedMentions)
-  response.send_message.assert_not_awaited()
- async def test_top_command_voice_list_and_position(self):
+  self.assertIs(view.message,interaction.followup.send.return_value)
+  interaction.response.send_message.assert_not_awaited()
+ async def test_top_command_voice_data_and_controls(self):
   from types import SimpleNamespace as Obj
   from unittest.mock import AsyncMock
-  import time
   from datetime import datetime, timezone
+  import io
+  from PIL import Image
   day=datetime.now(timezone.utc).date().isoformat()
   self.bot.db.con.execute('INSERT INTO voice_ledger VALUES(?,?,?,?,?,?,?)',
                           ('test',123,88,day,'group','9000','0'))
   self.bot.db.con.commit()
-  state={'done':False}
-  async def deferred(**kwargs): state['done']=True
-  response=Obj(defer=AsyncMock(side_effect=deferred),send_message=AsyncMock(),is_done=lambda:state['done'])
-  guild=Obj(id=123,members=[Obj(id=88,bot=False)],icon=None)
-  interaction=Obj(guild=guild,guild_id=123,user=Obj(id=88),client=self.bot,response=response,
-                  followup=Obj(send=AsyncMock()),channel_id=55)
+  guild=Obj(id=123,name='Nexoria',members=[Obj(id=88,bot=False,display_name='Alice')],icon=None)
+  interaction=self.top_interaction(guild,user_id=88)
   group=v3_ui.Act();await group.top.callback(group,interaction,'week','voice',10)
-  embeds=interaction.followup.send.await_args.kwargs['embeds']
-  self.assertEqual(len(embeds),1)
-  self.assertIn('1. <@88> — 2 ч 30 мин',embeds[0].description)
-  self.assertIn('#1',embeds[0].fields[0].value)
-  self.assertIsNone(embeds[0].thumbnail.url if embeds[0].thumbnail else None)
+  kwargs=interaction.followup.send.await_args.kwargs
+  view=kwargs['view']
+  self.assertEqual(Image.open(io.BytesIO(kwargs['file'].fp.read())).width,1200)
+  # Переключение категории, периода и лимита редактирует исходное сообщение.
+  click=Obj(user=Obj(id=88,display_name='Alice'),guild=None,guild_id=123,client=self.bot,
+            response=Obj(defer=AsyncMock(),send_message=AsyncMock()),channel_id=55,
+            edit_original_response=AsyncMock())
+  text_button=next(c for c in view.children if c.label=='💬 Текст')
+  await text_button.callback(click)
+  self.assertEqual(view.category,'text')
+  self.assertEqual(text_button.style,discord.ButtonStyle.primary)
+  edited=click.edit_original_response.await_args.kwargs
+  self.assertEqual(edited['embed'].colour.value,0xB57CFF)
+  self.assertEqual(edited['attachments'][0].filename,'top.png')
+  self.assertIs(edited['view'],view)
+  click.response.defer.reset_mock(); click.edit_original_response.reset_mock()
+  await next(c for c in view.children if c.label=='Месяц').callback(click)
+  self.assertEqual(view.period,'month')
+  await next(c for c in view.children if c.label=='ТОП-25').callback(click)
+  self.assertEqual(view.limit,25)
+  click.edit_original_response.assert_awaited()
+  # Чужая панель не управляется.
+  foreign=Obj(id=99)
+  denied=Obj(user=foreign,response=Obj(send_message=AsyncMock()))
+  self.assertFalse(await view.interaction_check(denied))
+  denied.response.send_message.assert_awaited_once()
  async def test_command_channel_restriction(self):
   from types import SimpleNamespace as Obj
   self.bot.service.set_config(123,'command_channel','55',77)

@@ -10,7 +10,7 @@ log = logging.getLogger('activebot.service')
 PRIVILEGES = ('normal', 'vip', 'support', 'premium')
 MESSAGE_POINTS = {'normal':5,'vip':7,'support':8,'premium':10}
 DECAY_POINTS = {'normal':200,'vip':150,'support':125,'premium':100}
-PERMISSIONS = {'give','delete','reset','freeze','report','weekly','privileges','logs'}
+PERMISSIONS = {'give','delete','reset','freeze','report','weekly','privileges','logs','tickets'}
 DURATION = re.compile(r'^(\d+)([smhd])$')
 PRIVILEGE_LABELS = {'normal':'Обычная','vip':'VIP','support':'Support','premium':'Premium'}
 MONTHS = ('','январь','февраль','март','апрель','май','июнь','июль','август',
@@ -66,6 +66,10 @@ class Service:
         CREATE TABLE IF NOT EXISTS v3_top_periods(guild INTEGER NOT NULL,period_type TEXT NOT NULL,period_id TEXT NOT NULL,category TEXT NOT NULL,finished REAL NOT NULL,winners TEXT NOT NULL DEFAULT '',PRIMARY KEY(guild,period_type,period_id,category));
         CREATE TABLE IF NOT EXISTS voice_ledger(id TEXT PRIMARY KEY,guild INTEGER NOT NULL,user INTEGER NOT NULL,day TEXT NOT NULL,mode TEXT NOT NULL,seconds TEXT NOT NULL,points TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS v3_voice_top ON voice_ledger(guild,day,user,mode);
+        CREATE TABLE IF NOT EXISTS v3_tickets(id INTEGER PRIMARY KEY AUTOINCREMENT,guild INTEGER NOT NULL,user INTEGER NOT NULL,username TEXT NOT NULL DEFAULT '',display_name TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT 'bug',text TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'new',channel INTEGER,message INTEGER,created REAL NOT NULL,updated REAL,admin INTEGER,admin_name TEXT NOT NULL DEFAULT '',response TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '',delivered INTEGER NOT NULL DEFAULT 0,delivery_error TEXT NOT NULL DEFAULT '',notified INTEGER NOT NULL DEFAULT 0,notify_error TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS v3_tickets_guild_status ON v3_tickets(guild,status,id);
+        CREATE TABLE IF NOT EXISTS v3_ticket_events(id INTEGER PRIMARY KEY AUTOINCREMENT,ticket_id INTEGER NOT NULL,guild INTEGER NOT NULL,actor INTEGER,action TEXT NOT NULL,detail TEXT NOT NULL DEFAULT '',result TEXT NOT NULL DEFAULT '',at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS v3_ticket_events_ticket ON v3_ticket_events(ticket_id,at);
         ''')
         # Preserve legacy rewards and the existing administrators' basic adjustment rights.
         self.con.execute("INSERT OR IGNORE INTO v3_reward(guild,role,threshold) SELECT guild,role,threshold FROM rewards")
@@ -387,6 +391,76 @@ class Service:
                     self.con.execute('INSERT OR REPLACE INTO v3_top_periods VALUES(?,?,?,?,?,?)',
                                      (guild,period_type,period['id'],category,self.clock(),','.join(winners)))
         return awarded
+
+    # ---------- Тикеты «Баги / Вопросы» ----------
+    def _ticket_event(self,guild,ticket_id,actor,action,detail='',result='',at=None):
+        self.con.execute('INSERT INTO v3_ticket_events(ticket_id,guild,actor,action,detail,result,at) VALUES(?,?,?,?,?,?,?)',
+                         (ticket_id,guild,actor,action,str(detail or '')[:1000],str(result or '')[:500],
+                          self.clock() if at is None else at))
+    def create_ticket(self,guild,user,username,display_name,text,kind='bug',now=None):
+        value=str(text or '').strip()
+        if not value: raise ValueError('Текст обращения не может быть пустым.')
+        if len(value)>2000: raise ValueError('Текст обращения слишком длинный.')
+        ts=self.clock() if now is None else now
+        with self.con:
+            cur=self.con.execute('INSERT INTO v3_tickets(guild,user,username,display_name,kind,text,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?)',
+                                 (guild,user,str(username or ''),str(display_name or ''),str(kind or 'bug'),value,'new',ts,ts))
+            ticket_id=cur.lastrowid
+            self._ticket_event(guild,ticket_id,user,'created','','new',ts)
+        return self.ticket(guild,ticket_id)
+    def ticket(self,guild,ticket_id):
+        row=self.con.execute('SELECT * FROM v3_tickets WHERE guild=? AND id=?',(guild,int(ticket_id))).fetchone()
+        return dict(row) if row else None
+    def ticket_events(self,ticket_id):
+        return [dict(row) for row in self.con.execute('SELECT * FROM v3_ticket_events WHERE ticket_id=? ORDER BY id',(int(ticket_id),)).fetchall()]
+    def list_tickets(self,guild,limit=20):
+        return [dict(row) for row in self.con.execute('SELECT * FROM v3_tickets WHERE guild=? ORDER BY id DESC LIMIT ?',(guild,int(limit))).fetchall()]
+    def open_ticket_ids(self):
+        return [row[0] for row in self.con.execute("SELECT id FROM v3_tickets WHERE status='pending' ORDER BY id").fetchall()]
+    def attach_ticket_message(self,guild,ticket_id,channel,message,now=None):
+        ts=self.clock() if now is None else now
+        with self.con:
+            cur=self.con.execute("UPDATE v3_tickets SET channel=?,message=?,status='pending',updated=? WHERE guild=? AND id=? AND status='new'",
+                                 (int(channel),int(message),ts,guild,int(ticket_id)))
+            if cur.rowcount:
+                self._ticket_event(guild,ticket_id,None,'sent',f'{channel}/{message}','pending',ts)
+        return self.ticket(guild,ticket_id)
+    def ticket_channel_failed(self,guild,ticket_id,error='',now=None):
+        ts=self.clock() if now is None else now
+        with self.con:
+            self.con.execute('UPDATE v3_tickets SET delivery_error=?,updated=? WHERE guild=? AND id=?',(str(error or '')[:500],ts,guild,int(ticket_id)))
+            self._ticket_event(guild,ticket_id,None,'channel_error','',str(error or '')[:500],ts)
+        return self.ticket(guild,ticket_id)
+    def set_ticket_notified(self,guild,ticket_id,ok,error='',now=None):
+        ts=self.clock() if now is None else now
+        with self.con:
+            self.con.execute('UPDATE v3_tickets SET notified=?,notify_error=?,updated=? WHERE guild=? AND id=?',
+                             (1 if ok else 0,'' if ok else str(error or '')[:500],ts,guild,int(ticket_id)))
+            self._ticket_event(guild,ticket_id,None,'notify','','delivered' if ok else str(error or 'failed')[:500],ts)
+        return self.ticket(guild,ticket_id)
+    def complete_ticket(self,guild,ticket_id,actor,admin_name,action,text,now=None):
+        """Атомарно закрывает обращение: только один администратор может ответить или отказать."""
+        if action not in ('answer','reject'): raise ValueError('Неизвестное действие с тикетом.')
+        value=str(text or '').strip()
+        if not value: raise ValueError('Причина отказа обязательна.' if action=='reject' else 'Текст ответа не может быть пустым.')
+        ts=self.clock() if now is None else now
+        with self.con:
+            if action=='answer':
+                cur=self.con.execute("UPDATE v3_tickets SET status='answered',response=?,reason='',admin=?,admin_name=?,updated=?,delivered=0,delivery_error='' WHERE guild=? AND id=? AND status='pending'",
+                                     (value,actor,str(admin_name or ''),ts,guild,int(ticket_id)))
+            else:
+                cur=self.con.execute("UPDATE v3_tickets SET status='rejected',reason=?,response='',admin=?,admin_name=?,updated=?,delivered=0,delivery_error='' WHERE guild=? AND id=? AND status='pending'",
+                                     (value,actor,str(admin_name or ''),ts,guild,int(ticket_id)))
+            if not cur.rowcount: return False
+            self._ticket_event(guild,ticket_id,actor,action,value[:500],'ok',ts)
+        return True
+    def set_ticket_delivery(self,guild,ticket_id,delivered,error='',actor=None,now=None):
+        ts=self.clock() if now is None else now
+        with self.con:
+            self.con.execute('UPDATE v3_tickets SET delivered=?,delivery_error=?,updated=? WHERE guild=? AND id=?',
+                             (1 if delivered else 0,'' if delivered else str(error or '')[:500],ts,guild,int(ticket_id)))
+            self._ticket_event(guild,ticket_id,actor,'delivery','','delivered' if delivered else str(error or 'failed')[:500],ts)
+        return self.ticket(guild,ticket_id)
 
     def voice_interval(self,guild,user,start,end,mode):
         if end<=start: return
